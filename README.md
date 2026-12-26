@@ -1,5 +1,10 @@
 # xiaomiev-cf
 
+> **米车助手-安卓版**：开发中，持续更新。数据手机本地存储，免部署更安全，稍后开源。
+>
+> 链接：<https://drive.uc.cn/s/29fd1fcfb5574>
+> 复制口令打开 UC 网盘：`~U_C59213YIFUb~`
+
 个人自用的小米汽车数据台账，部署在 **Cloudflare Workers 免费档**（Static Assets + D1 + Cron），采用独立实现的前后端代码与自有视觉风格。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
 
 - **无服务器**：无需自购服务器或数据库，Workers 免费额度即可运行。
