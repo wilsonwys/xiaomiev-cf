@@ -69,6 +69,40 @@
     </nav>
   </div>
 
+  <!-- 扫码绑定小米账号 -->
+  <div id="qrDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="qrDialogTitle">
+    <div class="modal-card">
+      <h3 id="qrDialogTitle">扫码绑定小米账号</h3>
+      <div id="qrArea"></div>
+      <div class="modal-actions">
+        <button id="qrClose" class="btn" type="button">关闭</button>
+        <button id="qrRefresh" class="btn primary" type="button">刷新二维码</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手动配置设备身份 -->
+  <div id="manualDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="manualDialogTitle">
+    <div class="modal-card">
+      <h3 id="manualDialogTitle">手动配置设备</h3>
+      <p class="note">非扫码方式（如抓包 serviceLoginTicketAuth）需同时填写 deviceId 与 EUI；已绑定时保存会立即切换设备身份并续期。</p>
+      <div class="form">
+        <label>deviceId
+          <input id="manualDev" type="text" placeholder="an_... 或抓包获取的设备号" autocomplete="off" />
+        </label>
+        <label>EUI
+          <input id="manualEui" type="text" placeholder="请求头中的 EUI" autocomplete="off" />
+        </label>
+      </div>
+      <p id="manualMsg" class="err"></p>
+      <div class="modal-actions">
+        <button id="manualSave" class="btn primary" type="button">保存并应用</button>
+        <button id="manualClear" class="btn" type="button">清除配置</button>
+      </div>
+      <button id="manualClose" class="btn ghost modal-cancel" type="button">关闭</button>
+    </div>
+  </div>
+
   <!-- 扫码后选择设备身份 -->
   <div id="deviceDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="deviceDialogTitle">
     <div class="modal-card">

@@ -72,6 +72,15 @@ const fmtSync = v => {
   const p = cst(t);
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
 };
+// 卡片内紧凑时间：MM-dd HH:mm（省略年份与秒）
+const fmtShortDT = v => { const s = fmtSync(v); return s.length >= 16 ? s.slice(5, 16) : s; };
+const fmtDurCompact = ms => {
+  if (ms == null || !Number.isFinite(Number(ms))) return '—';
+  const min = Number(ms) / 60000;
+  if (min < 1) return '<1分';
+  if (min >= 60) { const h = Math.floor(min / 60); const m = Math.floor(min - h * 60); return m > 0 ? `${h}时${m}分` : `${h}时`; }
+  return `${num(min, 0)}分`;
+};
 const STAGES = {
   cars: '检查车辆', months: '检查月份', month_stats: '补拉月度统计', data_page: '补拉总览',
   charge_months: '检查充电月份', charges: '补拉充电记录', status: '刷新实时车况',
@@ -79,11 +88,17 @@ const STAGES = {
 };
 const stageLabel = p => STAGES[p] || p || '未开始';
 const mm = 'YYYY-MM';
-let state = { view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false, syncing: false,
+let state = {
+  view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false, syncing: false,
   config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, amapKeyConfigured: false }, geo: null,
   map: null, selectedTripId: '', tripFilter: 'all', tripDate: { y: 'all', m: 'all', d: 'all' },
+  tripExpanded: new Set(),
   fpFilter: { y: 'all', m: 'all', d: 'all' }, fpSelectedDays: null,
-  trackCache: new Map(), extremes: null, backupMsg: '', settingsReturn: 'dashboard' };
+  trackCache: new Map(), extremes: null, backupMsg: '', settingsReturn: 'dashboard',
+  auth: null, effTab: 0, chargeFilter: 'all',
+  recordSource: '', recordList: [], recordTotal: 0, recLoading: false, recExpanded: new Set(), recordLoaded: false,
+  countsOpen: false,
+};
 let renderSeq = 0;
 const okCoord = v => v != null && v !== '' && String(v) !== 'null' && Number.isFinite(Number(v));
 
@@ -104,27 +119,44 @@ function toast(msg) {
 function showLogin() { $('#loginView').classList.remove('hidden'); $('#appView').classList.add('hidden'); }
 function showApp() { $('#loginView').classList.add('hidden'); $('#appView').classList.remove('hidden'); }
 
-// 主题：跟随系统变量 + 同步地图引擎样式
-const currentTheme = () => document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-function applyTheme(theme, persist = true) {
-  document.documentElement.dataset.theme = theme;
-  if (persist) localStorage.setItem('evv_theme', theme);
-  if (state.map && state.map.setTheme) state.map.setTheme(theme);
+// 主题：支持 跟随系统 / 深色 / 浅色（与安卓版一致），并同步地图引擎样式
+const themePref = () => {
+  const v = localStorage.getItem('evv_theme');
+  return v === 'light' || v === 'dark' ? v : 'system';
+};
+let appliedTheme = 'dark';
+const currentTheme = () => appliedTheme;
+function applyTheme(pref = themePref(), persist = true) {
+  if (persist) localStorage.setItem('evv_theme', pref);
+  const actual = pref === 'light' || pref === 'dark'
+    ? pref
+    : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  appliedTheme = actual;
+  document.documentElement.dataset.theme = actual;
+  if (state.map && state.map.setTheme) state.map.setTheme(actual);
 }
 
-const TITLES = { dashboard: '总览', trips: '行程与足迹', charging: '充电', footprint: '行程与足迹', efficiency: '统计', status: '车况', settings: '设置' };
+const TITLES = {
+  dashboard: '总览', status: '车况', trips: '行程与足迹', footprint: '行程与足迹',
+  efficiency: '统计', charging: '充电', settings: '设置', records: '原始记录', about: '关于与更新日志',
+};
+const TABS = ['dashboard', 'status', 'trips', 'footprint', 'efficiency', 'charging'];
 const tripSeg = active => `<div class="seg" role="tablist" aria-label="行程与足迹"><button type="button" role="tab" data-seg="trips" class="${active === 'trips' ? 'active' : ''}">行程</button><button type="button" role="tab" data-seg="footprint" class="${active === 'footprint' ? 'active' : ''}">足迹</button></div>`;
 const bindTripSeg = root => $$('[data-seg]', root).forEach(b => b.onclick = () => { if (state.view !== b.dataset.seg) { state.view = b.dataset.seg; render(); } });
 const kpi = (label, value, sub = '', unit = '') => `<div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}${unit && value !== '—' ? `<small>${esc(unit)}</small>` : ''}</div><div class="sub">${esc(sub)}</div></div>`;
 const infoGrid = items => `<div class="info-grid">${items.map(([k, v]) => `<div class="info-card"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}</div>`;
 const infoCard = (label, value, { unit = '', stat = false, tone = '' } = {}) => `<div class="info-card${stat ? ' stat' : ''}${tone ? ' tone-' + tone : ''}"><span>${esc(label)}</span><b>${esc(value == null || value === '' ? '—' : value)}${unit && value != null && value !== '' ? `<small>${esc(unit)}</small>` : ''}</b></div>`;
+const infoItems = items => `<div class="info-grid">${items.map(it => infoCard(it.label, it.value, it)).join('')}</div>`;
 const nowCST = () => { const p = cst(Date.now()); return `${p.year}-${p.month}-${p.day}`; };
 const empty = msg => `<div class="card empty"><div class="big">◌</div>${esc(msg)}</div>`;
 const table = (head, rows) => `<div class="card"><table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+const switchBtn = (id, on, label = '') => `<button type="button" id="${id}" class="switch${on ? ' on' : ''}" role="switch" aria-checked="${on}" aria-label="${esc(label)}" title="${esc(label)}"><span></span></button>`;
+const chipBtn = (attr, value, label, active) => `<button type="button" class="chip${active ? ' active' : ''}" data-${attr}="${esc(value)}">${esc(label)}</button>`;
+const segTabs = (attr, items, active) => `<div class="seg seg-full" role="tablist">${items.map(([v, label]) => `<button type="button" role="tab" data-${attr}="${esc(v)}" class="${String(active) === String(v) ? 'active' : ''}">${esc(label)}</button>`).join('')}</div>`;
 
 function bars(items, labelFn, valueFn, max = 12, unit = '') {
   const list = items.slice(-max);
-  if (!list.length) return '<p class="muted">暂无趋势数据</p>';
+  if (!list.length) return '<p class="muted empty-inline">暂无趋势数据</p>';
   const peak = Math.max(...list.map(valueFn), 1);
   return `<div class="bars">${list.map((x, idx) => {
     const v = valueFn(x);
@@ -216,7 +248,8 @@ function drawMileageChart(data) {
 
 async function loadViews() {
   const [views, s, cfg] = await Promise.all([api('/api/views'), api('/api/auth/status'), api('/api/config')]);
-  state.views = views; state.cursor = s.cursor; state.bound = s.bound; state.config = cfg; state.extremes = null;
+  state.views = views; state.cursor = s.cursor; state.bound = s.bound; state.auth = s; state.config = cfg;
+  if (!s.bound) state.extremes = null;
   updateTopSubtitle();
 }
 function updateTopSubtitle() {
@@ -242,19 +275,17 @@ async function mountMap(container, cfg = {}) {
   state.map = await createMap(container, { ...state.config, ...cfg });
   return state.map;
 }
-function geoTracks(geo, { selectedId = '', year = '', days = null } = {}) {
+function geoTracks(geo, { selectedId = '', days = null } = {}) {
   const details = new Map((geo?.details || []).map(d => [String(d.tripId), d]));
   const tracks = new Map((geo?.tracks || []).map(t => [String(t.tripId), t.points || []]));
   const out = [];
   for (const [id, rawPts] of tracks) {
     const d = details.get(id) || {};
     const day = dayKeyOf(d.tripStartTime);
-    if (year && !day.startsWith(year)) continue;
     if (days && !days.has(day)) continue;
     const pts = (rawPts || []).filter(p => p && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
       .map(p => [Number(p[0]), Number(p[1])]);
     if (!pts.length) continue;
-    // 起终点直接取轨迹首尾点，确保标记与轨迹完全重合（详情里的经纬度存在数百米偏差）
     const start = pts[0];
     const end = pts[pts.length - 1];
     const active = selectedId && String(selectedId) === id;
@@ -278,20 +309,22 @@ async function loadFullTrack(tripId) {
   } catch { return null; }
 }
 
+let lastView = '';
 async function render() {
   const seq = ++renderSeq;
   const v = state.view;
+  if (v !== lastView) { lastView = v; window.scrollTo(0, 0); }
   const V = state.views || {};
   $('#viewTitle').textContent = TITLES[v] || v;
+  const isTab = TABS.includes(v);
   const activeTab = v === 'footprint' ? 'trips' : v;
   $$('#bottomNav button').forEach(b => b.classList.toggle('active', b.dataset.view === activeTab));
-  const isSettings = v === 'settings';
   const backBtn = $('#backBtn');
-  if (backBtn) backBtn.classList.toggle('hidden', !isSettings);
+  if (backBtn) backBtn.classList.toggle('hidden', isTab);
   const nav = $('#bottomNav');
-  if (nav) nav.classList.toggle('hidden', isSettings);
+  if (nav) nav.classList.toggle('hidden', !isTab);
   const setBtn = $('#settingsBtn');
-  if (setBtn) setBtn.classList.toggle('active', isSettings);
+  if (setBtn) setBtn.classList.toggle('active', ['settings', 'records', 'about'].includes(v));
   updateTopSubtitle();
   const c = $('#content');
   const st = V.status || {};
@@ -304,58 +337,155 @@ async function render() {
     const totalMileage = st.totalMileage ?? sum.stat?.totalMileage;
     const energy = sum.energyStat || {};
     const noa = sum.noaStat || {};
+    const avgEnergy = energy.avyEnergyConsumption ?? energy.avgEnergyConsumption;
+    const bindDays = Number(sum.stat?.carBindDays) > 0 ? Number(sum.stat.carBindDays) : null;
+    const dailyKm = totalMileage != null && bindDays ? Number(totalMileage) / bindDays : null;
     const phase = state.cursor?.phase || 'cars';
     const lastSync = fmtSync(state.cursor?.lastOk || state.cursor?.lastRun);
     const mileage = V.mileage || null;
     const todayStart = new Date(nowCST() + 'T00:00:00+08:00').getTime();
     const since30 = Date.now() - 30 * 86400000;
     const t30 = trips.filter(t => Number(t.tripStartTime) > since30);
+    const todayTrips = trips.filter(t => Number(t.tripStartTime) > todayStart).length;
     const km30 = t30.reduce((s, t) => s + Number(t.drivingMileage || 0) / 1000, 0);
     const chargeEnergy = charges.reduce((s, x) => s + Number(x.energy || 0), 0);
     const latestTrip = trips[0] || null;
+    const latestCharge = charges[0] || null;
+    // 驾驶方式：辅助驾驶 vs 人驾（来自 trip/dataPage.noaStat）
+    const adKm = Number(noa.adMileage) > 0 ? Number(noa.adMileage) : null;
+    const manualKm = noa.humanMileage != null && noa.humanMileage !== '' ? Number(noa.humanMileage)
+      : (adKm != null && totalMileage != null && Number(totalMileage) >= adKm ? Number(totalMileage) - adKm : null);
+    const parsePct = x => Number.isFinite(parseFloat(String(x ?? '').replace('%', ''))) ? parseFloat(String(x).replace('%', '')) : null;
+    const adRatio = parsePct(noa.adMileagePercent) ?? (adKm != null && totalMileage > 0 ? adKm / Number(totalMileage) * 100 : null);
+    const manualRatio = parsePct(noa.humanMileagePercent) ?? (adRatio != null ? Math.max(0, Math.min(100, 100 - adRatio)) : null);
+    const parkingSpot = V.parking?.parkingSpotNumber ? String(V.parking.parkingSpotNumber) : '—';
+    const energySub = [energy.title || '', energy.rank ? '排名 ' + energy.rank : ''].filter(Boolean).join(' · ');
+
     c.innerHTML = `
+      ${!state.bound ? `<div class="banner warn-banner"><span>当前未登录，仅可查看本地历史数据；重新扫码后可继续同步新数据。</span><button type="button" class="btn" id="goSettings">去设置</button></div>` : ''}
+      ${state.cursor?.lastError ? `<div class="banner err-banner"><span>同步异常：${esc(state.cursor.lastError)}</span></div>` : ''}
       <div class="kpis">
         ${kpi('剩余电量', st.batteryLevel != null ? num(st.batteryLevel, 0) : '—', '实时车况', '%')}
         ${kpi('动态续航', st.remainingRange != null ? num(st.remainingRange, 0) : '—', '预估可行驶里程', 'km')}
-        ${kpi('累计里程', totalMileage != null ? num(totalMileage, 0) : '—', sum.stat?.carBindDays ? '绑定 ' + sum.stat.carBindDays + ' 天' : '当前总里程', 'km')}
-        ${kpi('平均电耗', energy.avyEnergyConsumption ? num(energy.avyEnergyConsumption) : '—', energy.title ? energy.title + ' · 排名 ' + energy.rank : '', 'kWh/100km')}
-        ${kpi('充电次数', charges.length, '累计 ' + num(chargeEnergy) + ' kWh', '次')}
-        ${kpi('近期行程', trips.length, latestTrip ? dt(latestTrip.tripStartTime) : '按活跃日逐日补拉', '条')}
+        ${kpi('累计里程', totalMileage != null ? num(totalMileage, 0) : '—', bindDays ? `绑定 ${num(bindDays, 0)} 天` : '当前总里程', 'km')}
+        ${kpi('平均电耗', avgEnergy != null ? num(avgEnergy, 1) : '—', energySub, 'kWh/100km')}
+        ${kpi('充电次数', charges.length, `累计 ${num(chargeEnergy, 1)} kWh`, '次')}
+        ${kpi('近期行程', trips.length, latestTrip ? fmtShortDT(latestTrip.tripStartTime) : '按活跃日逐日补拉', '条')}
+      </div>
+      ${adKm != null || adRatio != null ? `<div class="card">
+        <div class="card-head"><h3>驾驶方式</h3>${bindDays ? `<span class="card-meta">绑定 ${num(bindDays, 0)} 天</span>` : ''}</div>
+        <div class="info-grid">
+          ${infoCard('辅助驾驶', adRatio != null ? `${num(adRatio, 0)}%` : '—', { unit: adKm != null ? `${num(adKm, 0)} km` : '', stat: true, tone: 'data' })}
+          ${infoCard('人驾', manualRatio != null ? `${num(manualRatio, 0)}%` : '—', { unit: manualKm != null ? `${num(manualKm, 0)} km` : '', stat: true, tone: 'data' })}
+        </div>
+        <div class="drive-labels"><span>辅助驾驶</span><span>人驾</span></div>
+        <div class="drive-bar"><i style="width:${adRatio != null ? Math.max(0, Math.min(100, adRatio)) : 0}%"></i></div>
+      </div>` : ''}
+      <div class="card">
+        <h3>行车速览</h3>
+        ${infoGrid([
+          ['今日行程', `${todayTrips} 次`],
+          ['近 30 天行程', `${t30.length} 次`],
+          ['近 30 天里程', `${num(km30, 1)} km`],
+          ['最近行程', latestTrip ? fmtShortDT(latestTrip.tripStartTime) : '—'],
+          ['最近充电', latestCharge ? fmtShortDT(latestCharge.startTime) : '—'],
+          ['最近充电电量', latestCharge ? `${num(latestCharge.energy, 1)} kWh` : '—'],
+        ])}
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>车辆信息</h3>${bindDays ? `<span class="card-meta">绑定 ${num(bindDays, 0)} 天</span>` : ''}</div>
+        ${infoGrid([
+          ['车辆', V.vehicle?.carName || V.vehicle?.carModel || '未绑定'],
+          ['车型与车牌', `${V.vehicle?.carModel || '—'} · ${V.vehicle?.carPlate || '—'}`],
+          ['日均里程', dailyKm != null ? `${num(dailyKm, 1)} km` : '—'],
+          ['停车位', parkingSpot],
+        ])}
+        ${state.cursor?.lastError ? `<div class="banner err-banner inline-banner"><span>同步异常：${esc(state.cursor.lastError)}</span></div>` : ''}
       </div>
       <div class="card chart-card">
-        <div class="card-head"><h3>累计里程增长曲线</h3><span class="card-meta">${totalMileage != null ? '当前 ' + num(totalMileage, 0) + ' km' : ''}${mileage?.statsThrough ? ' · 统计至 ' + esc(mileage.statsThrough) : ''}</span></div>
+        <div class="card-head"><h3>累计里程增长曲线</h3><span class="card-meta">${totalMileage != null ? `当前 ${num(totalMileage, 0)} km` : ''}${mileage?.statsThrough ? ` · 统计至 ${esc(mileage.statsThrough)}` : ''}</span></div>
         <div id="mileageChart" class="mileage-wrap"></div>
         <p class="note">${mileage?.points?.length
           ? `按日累加月度统计的每日里程（${esc(mileage.points[0][0])} 至 ${esc(mileage.statsThrough)}）${mileage.tail ? `，累计 ${esc(num(mileage.points[mileage.points.length - 1][1], 0))} km；当月月报未生成，末段虚线按实时总里程 ${esc(num(mileage.current, 0))} km 衔接（差额 ${esc(num(mileage.current - mileage.points[mileage.points.length - 1][1], 0))} km 为当月尚未汇总的里程）` : ''}。`
           : '同步月度统计后即可生成累计里程曲线。'}</p>
       </div>
-      <div class="grid2">
-        <div class="card"><h3>近 12 个月里程（km）</h3>${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 12, ' km')}</div>
-        <div class="card"><h3>车辆与同步</h3>${infoGrid([
-          ['车辆', V.vehicle?.carName || V.vehicle?.carModel || '未绑定'],
-          ['车型 / 车牌', `${V.vehicle?.carModel || '—'} · ${V.vehicle?.carPlate || '—'}`],
-          ['智驾占比', noa.adMileagePercent ? `${noa.adMileagePercent}%（${noa.adMileage ?? '—'} km）` : '—'],
-          ['座舱温度', st.inTemp != null ? `${num(st.inTemp, 0)}°C${st.targetTemp != null ? ' · 设定 ' + num(st.targetTemp, 0) + '°C' : ''}` : '—'],
-          ['同步状态', stageLabel(phase)],
-          ['最后同步', lastSync],
-        ])}${state.cursor?.lastError ? `<p class="err note">同步异常：${esc(state.cursor.lastError)}</p>` : ''}</div>
-      </div>
-      <div class="grid2">
-        <div class="card"><h3>今日行车简报</h3>${infoGrid([
-          ['今日行程', trips.filter(t => Number(t.tripStartTime) > todayStart).length + ' 次'],
-          ['近 30 天行程', t30.length + ' 次'],
-          ['近 30 天里程', num(km30, 1) + ' km'],
-        ])}</div>
-        <div class="card"><h3>最近一次行程 / 充电</h3>${infoGrid([
-          ['最近行程', latestTrip ? dt(latestTrip.tripStartTime) : '—'],
-          ['最近行程里程', latestTrip ? num(Number(latestTrip.drivingMileage || 0) / 1000, 1) + ' km' : '—'],
-          ['最近充电', charges[0] ? dt(charges[0].startTime) : '—'],
-        ])}</div>
+      <div class="card">
+        <div class="card-head"><h3>月度里程趋势（km）</h3></div>
+        ${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 12, ' km')}
       </div>`;
     bindBars(c);
     drawMileageChart(mileage);
+    const goSettings = $('#goSettings');
+    if (goSettings) goSettings.onclick = () => openSettings();
     return;
   }
+
+  if (v === 'status') {
+    const gearMap = { 0: 'P', 1: 'R', 2: 'N', 3: 'D' };
+    const gearText = st.gear == null ? '—' : (gearMap[st.gear] ?? String(st.gear));
+    const lockText = st.lock == null ? '—' : Number(st.lock) === 1 ? '已解锁' : Number(st.lock) === 2 ? '已锁车' : `状态 ${st.lock}`;
+    const lockTone = st.lock == null ? '' : Number(st.lock) === 2 ? 'ok' : Number(st.lock) === 1 ? 'warn' : '';
+    const openCloseText = v => v == null ? '—' : Number(v) === 1 ? '已打开' : (Number(v) === 0 || Number(v) === 2 ? '已关闭' : `状态 ${v}`);
+    const openTone = v => v == null ? '' : (Number(v) === 1 ? 'warn' : 'ok');
+    const trunkText = openCloseText(st.trunk);
+    const winText = v => v == null ? '—' : (Number(v) <= 0 ? '已关闭' : `已打开 ${num(Number(v), Number(v) === Math.floor(Number(v)) ? 0 : 1)}%`);
+    const winTone = v => v == null ? '' : (Number(v) > 0 ? 'warn' : 'ok');
+    const onOff = v => v == null ? '—' : (Number(v) ? '已开启' : '已关闭');
+    const onTone = v => v == null ? '' : (Number(v) ? 'warn' : 'ok');
+    const sentryText = v => v == null ? '—' : Number(v) === 0 ? '已关闭' : Number(v) === 1 ? '已开启' : Number(v) === 2 ? '行车记录' : `状态 ${v}`;
+    const sentryTone = v => v == null ? '' : (Number(v) === 0 ? 'ok' : 'warn');
+    const tire = st.tireKpa || {};
+    const tireCell = (label, val) => infoCard(label, val == null ? '—' : num(val, 0), { unit: val == null ? '' : 'kPa', stat: true, tone: val != null && Number(val) < 230 ? 'warn' : 'data' });
+    const hasStatus = st.batteryLevel != null || st.totalMileage != null || st.speed != null || Object.values(tire).some(v => v != null);
+    if (!hasStatus) { c.innerHTML = empty('尚未获取实时车况，点击右上角同步按钮刷新'); return; }
+    const groupCard = (title, cells, meta = '') => `<div class="card">
+      <div class="card-head"><h3>${esc(title)}</h3>${meta ? `<span class="card-meta">${esc(meta)}</span>` : ''}</div>
+      <div class="info-grid">${cells.join('')}</div>
+    </div>`;
+    c.innerHTML = `
+      ${groupCard('电量、续航与充电', [
+        infoCard('剩余电量', st.batteryLevel != null ? num(st.batteryLevel, 0) : '—', { unit: '%', stat: true, tone: 'data' }),
+        infoCard('续航(CLTC)', st.cltcRange != null ? num(st.cltcRange, 0) : '—', { unit: 'km', stat: true, tone: 'data' }),
+        infoCard('续航(WLTC)', st.wltcRange != null ? num(st.wltcRange, 0) : '—', { unit: 'km', stat: true, tone: 'data' }),
+        infoCard('充电口', openCloseText(st.chargePort), { tone: openTone(st.chargePort) }),
+        infoCard('累计里程', st.totalMileage != null ? num(st.totalMileage, 0) : '—', { unit: 'km', stat: true, tone: 'data' }),
+        infoCard('当前车速', st.speed != null ? num(st.speed, 0) : '—', { unit: 'km/h', stat: true, tone: 'data' }),
+        infoCard('档位', gearText),
+      ], st.timestamp ? `数据时间 ${dt(st.timestamp)}` : '')}
+      ${groupCard('门舱与锁闭', [
+        infoCard('车锁', lockText, { tone: lockTone }),
+        infoCard('前备箱', openCloseText(st.frunk), { tone: openTone(st.frunk) }),
+        infoCard('后备箱', trunkText, { tone: openTone(st.trunk) }),
+        infoCard('主驾车窗', winText(st.windows?.fl), { tone: winTone(st.windows?.fl) }),
+        infoCard('副驾车窗', winText(st.windows?.fr), { tone: winTone(st.windows?.fr) }),
+        infoCard('左后车窗', winText(st.windows?.rl), { tone: winTone(st.windows?.rl) }),
+        infoCard('右后车窗', winText(st.windows?.rr), { tone: winTone(st.windows?.rr) }),
+      ])}
+      ${groupCard('空调与座舱', [
+        infoCard('空调', onOff(st.acOn), { tone: onTone(st.acOn) }),
+        infoCard('空调温度', st.targetTemp != null ? num(st.targetTemp, 0) : '—', { unit: '°C', stat: true, tone: 'data' }),
+        infoCard('车内温度', st.inTemp != null ? num(st.inTemp, 0) : '—', { unit: '°C', stat: true, tone: 'data' }),
+        infoCard('前挡除雾', onOff(st.defrost), { tone: onTone(st.defrost) }),
+        infoCard('后档加热', onOff(st.rearDefrost), { tone: onTone(st.rearDefrost) }),
+        infoCard('极速制冷', onOff(st.maxCool), { tone: onTone(st.maxCool) }),
+        infoCard('极速制热', onOff(st.maxHeat), { tone: onTone(st.maxHeat) }),
+      ])}
+      ${groupCard('胎压', [
+        tireCell('主驾胎压', tire.fl), tireCell('副驾胎压', tire.fr), tireCell('左后胎压', tire.rl), tireCell('右后胎压', tire.rr),
+      ], '低于 230 kPa 告警')}
+      ${groupCard('远程与定时', [
+        infoCard('哨兵模式', sentryText(st.sentry), { tone: sentryTone(st.sentry) }),
+        infoCard('远程启动', onOff(st.remoteStart), { tone: onTone(st.remoteStart) }),
+        infoCard('远程启动时间', st.lastRemoteStart ? fmtSync(st.lastRemoteStart) : '—'),
+        infoCard('定时充电', onOff(st.scheduledCharge), { tone: onTone(st.scheduledCharge) }),
+        infoCard('定时充电开始', st.scheduledStart || '—'),
+        infoCard('定时充电结束', st.scheduledEnd || '—'),
+      ])}
+      <p class="note page-note">状态颜色：绿色=已锁车/已关闭，橙色=已解锁/已打开/已开启；橙色数字为实时数据，其余为档位与时间等中性信息。</p>
+      <p class="note page-note">字段来自 refreshResults 的 iids 数组，每次同步刷新一次；仅展示含义已确认且有值的状态，可在设置页「原始记录」核对。</p>`;
+    return;
+  }
+
   if (v === 'trips') {
     if (!state.geo) c.innerHTML = '<div class="card empty"><div class="big">◌</div>正在加载行程数据…</div>';
     const geo = await loadGeo();
@@ -365,32 +495,36 @@ async function render() {
     const allDays = [...new Set(details.map(d => dayKeyOf(d.tripStartTime)).filter(Boolean))].sort().reverse();
     c.innerHTML = `
       ${tripSeg('trips')}
-      <div class="kpis" id="tripKpis"></div>
       <div class="card" id="tripFilterCard">
         <h3>筛选行程</h3>
         <div class="fp-selects" id="tripDateSelects"></div>
-        <div class="toolbar">
-          ${[['all', '全部行程'], ['long', '长途（≥10km）'], ['short', '短途（<10km）']].map(([k, label]) => `<button class="btn ${state.tripFilter === k ? 'primary' : ''}" data-filter="${k}">${label}</button>`).join('')}
-          <span class="hint">点击行程查看轨迹与详情</span>
+        <div class="chips" id="tripFilterChips">
+          ${chipBtn('filter', 'all', '全部行程', state.tripFilter === 'all')}
+          ${chipBtn('filter', 'long', '长途 ≥10km', state.tripFilter === 'long')}
+          ${chipBtn('filter', 'short', '短途 <10km', state.tripFilter === 'short')}
         </div>
       </div>
-      <div class="grid2">
-        <div class="card" id="tripMapCard"><h3>行程轨迹地图 · ${state.config.mapEnabled ? esc(state.map?.engine || '加载中…') : '已在设置中关闭'}</h3>
-          ${state.config.mapEnabled ? '<div id="tripMap" class="map-box"></div><div class="map-toolbar"><div id="replayBar" class="replay-bar hidden"></div></div>' : '<p class="muted">到「设置」开启地图显示。</p>'}
-        </div>
-        <div class="card" id="tripDetailCard"><h3>选中行程详情</h3><p class="muted">加载中…</p></div>
+      <div class="kpis" id="tripKpis"></div>
+      <div class="card" id="tripMapCard">
+        <div class="card-head"><h3>行程轨迹地图</h3><span class="card-meta" id="tripMapMeta">${state.config.mapEnabled ? esc(state.map?.engine || '加载中…') : '已关闭'}</span></div>
+        ${state.config.mapEnabled ? '<div id="tripMap" class="map-box"></div><div id="replayBar" class="replay-bar hidden"></div>' : '<p class="note">到「设置」开启地图显示。</p>'}
       </div>
-      <div id="tripTableWrap"></div>`;
+      <div class="card" id="tripListCard">
+        <div class="card-head"><h3>行程列表</h3><span class="card-meta" id="tripListMeta"></span></div>
+        <div id="tripTableWrap"></div>
+      </div>
+      <p class="note page-note" id="tripNote"></p>`;
     bindTripSeg(c);
+
     const yearsOf = () => [...new Set(allDays.map(x => x.slice(0, 4)))].sort().reverse();
     const monthsOf = y => [...new Set(allDays.filter(x => y === 'all' || x.startsWith(y)).map(x => x.slice(5, 7)))].sort();
     const normalizeDate = () => {
       const years = yearsOf();
       if (tf.y !== 'all' && !years.includes(tf.y)) tf.y = 'all';
-      const months = monthsOf(tf.y);
-      if (tf.m !== 'all' && !months.includes(tf.m)) tf.m = 'all';
-      const days = (tf.y !== 'all' && tf.m !== 'all') ? allDays.filter(x => x.startsWith(`${tf.y}-${tf.m}`)) : [];
-      if (tf.d !== 'all' && !days.includes(tf.d)) tf.d = 'all';
+      const mons = monthsOf(tf.y);
+      if (tf.m !== 'all' && !mons.includes(tf.m)) tf.m = 'all';
+      const dys = (tf.y !== 'all' && tf.m !== 'all') ? allDays.filter(x => x.startsWith(`${tf.y}-${tf.m}`)) : [];
+      if (tf.d !== 'all' && !dys.includes(tf.d)) tf.d = 'all';
     };
     const filteredOf = () => details.filter(d => {
       const day = dayKeyOf(d.tripStartTime);
@@ -401,40 +535,25 @@ async function render() {
       return state.tripFilter === 'all' || (state.tripFilter === 'long' ? km >= 10 : km < 10);
     });
     const selectedOf = filtered => filtered.find(d => String(d.tripId) === String(state.selectedTripId)) || filtered[0] || null;
-    const paintDetail = selected => {
-      const box = $('#tripDetailCard');
-      if (!box) return;
-      const perf = selected?.drivingPerformance || [];
-      const eperf = selected?.energyPerformance || [];
-      const body = selected ? `${infoGrid([
-        ['开始', dt(selected.tripStartTime)],
-        ['结束', dt(selected.tripEndTime)],
-        ['起点', selected.tripStartLocation || '—'],
-        ['终点', selected.tripEndLocation || '—'],
-        ['里程 / 时长', `${num(Number(selected.drivingMileage || 0) / 1000, 2)} km · ${num(Number(selected.drivingDuration || 0) / 60000, 1)} 分钟`],
-        ['平均 / 最高车速', `${num(selected.avgSpeed, 1)} / ${num(selected.maxSpeed, 0)} km/h`],
-        ['能耗 / NOA', `${num(selected.tripEnergyConsumption, 1)} kWh · ${num(Number(selected.noaMileage || 0) / 1000, 1)} km`],
-      ])}${perf.length ? `<p class="trip-scores"><span>驾驶评分</span>${perf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}</b></em>`).join('')}</p>` : ''}${eperf.length ? `<p class="trip-scores"><span>能耗构成</span>${eperf.map(p => `<em>${esc(p.item)} <b>${esc(p.score)}%</b></em>`).join('')}</p>` : ''}` : '<p class="muted">暂无行程详情</p>';
-      box.innerHTML = `<h3>选中行程详情</h3>${body}`;
-    };
+
     const paintReplayBar = (map, pts) => {
       const bar = $('#replayBar');
       if (!bar) return;
-      if (!(state.config.replayEnabled && map.replay && map.replay.available && pts && pts.length >= 2)) {
+      if (!(state.config.replayEnabled && map?.replay?.available && pts && pts.length >= 2)) {
         bar.classList.add('hidden'); bar.innerHTML = ''; return;
       }
       bar.classList.remove('hidden');
-      bar.innerHTML = '<span>轨迹回放</span><button class="btn" data-replay="toggle" title="暂停 / 继续">⏸</button><button class="btn" data-replay="restart" title="重播">↻</button><span class="muted" id="replayStatus"></span>';
+      bar.innerHTML = `<span class="replay-label">轨迹回放</span><button class="btn" data-replay="toggle" type="button">播放</button><button class="btn ghost" data-replay="restart" type="button">重播</button><span class="muted replay-status" id="replayStatus"></span>`;
       const status = $('#replayStatus');
-      const labels = { playing: '回放中', paused: '已暂停', ended: '回放结束', idle: '' };
+      const toggle = bar.querySelector('[data-replay=toggle]');
       let st = 'idle';
+      const labels = { playing: '回放中', paused: '已暂停', ended: '回放结束', idle: '' };
       map.replay.onStatus(s => {
         st = s;
         if (status) status.textContent = labels[s] || '';
-        const btn = bar.querySelector('[data-replay=toggle]');
-        if (btn) btn.textContent = s === 'playing' ? '⏸' : '▶';
+        if (toggle) toggle.textContent = s === 'playing' ? '暂停' : (s === 'paused' ? '继续' : (s === 'ended' ? '重播' : '播放'));
       });
-      bar.querySelector('[data-replay=toggle]').onclick = () => {
+      toggle.onclick = () => {
         if (st === 'playing') map.replay.pause();
         else if (st === 'paused') map.replay.resume();
         else map.replay.start(pts);
@@ -466,9 +585,9 @@ async function render() {
       state.selectedTripId = selected ? String(selected.tripId) : '';
       $('#tripKpis').innerHTML = [
         kpi('行程总数', filtered.length, '按筛选统计', '次'),
-        kpi('总里程', num(totalKm, 1), '行程详情原格式汇总', 'km'),
-        kpi('总时长', num(totalMin / 60, 1), num(totalMin, 0) + ' 分钟', '小时'),
-        kpi('平均速度', num(avgSpd, 0), '总里程 / 总时长', 'km/h'),
+        kpi('总里程', num(totalKm, 1), '行程详情汇总', 'km'),
+        kpi('总时长', num(totalMin / 60, 1), `${num(totalMin, 0)} 分钟`, '小时'),
+        kpi('平均速度', num(avgSpd, 0), '按总里程与总时长计算', 'km/h'),
       ].join('');
       const cards = filtered.map(d => {
         const km = Number(d.drivingMileage || 0) / 1000;
@@ -476,6 +595,11 @@ async function render() {
         const spd = d.avgSpeed ?? (min > 0 ? km / (min / 60) : null);
         const active = selected && String(d.tripId) === String(selected.tripId);
         const day = dayKeyOf(d.tripStartTime);
+        const perf = d.drivingPerformance || [];
+        const eperf = d.energyPerformance || [];
+        const noaKm = Number(d.noaMileage || 0) / 1000;
+        const expanded = state.tripExpanded.has(String(d.tripId));
+        const perfRow = (label, list, suffix, title) => `<div class="perf-line"><span class="perf-label">${label}</span><div class="perf-chips">${list.length ? list.map(p => `<span title="${esc(title)}">${esc(p.item)} <b>${esc(p.score)}${suffix}</b></span>`).join('') : '<span class="muted">—</span>'}</div></div>`;
         return `<div class="trip-card ${active ? 'sel' : ''}" role="button" tabindex="0" data-trip="${esc(d.tripId)}">
           <div class="trip-card-top">
             <div>
@@ -486,22 +610,46 @@ async function render() {
           </div>
           <div class="trip-place"><span class="dot dot-start"></span><span>${esc(d.tripStartLocation || '—')}</span></div>
           <div class="trip-place"><span class="dot dot-end"></span><span>${esc(d.tripEndLocation || '—')}</span></div>
-          <div class="trip-card-foot">
-            <span>用时 ${esc(num(min, 0))} 分钟</span>
-            <span class="muted">平均 ${esc(num(spd, 0))} km/h</span>
+          <div class="trip-minis">
+            <div><span>用时</span><b>${esc(fmtDurCompact(d.drivingDuration))}</b></div>
+            <div><span>均速</span><b>${esc(num(spd, 0))}<small>km/h</small></b></div>
+            <div><span>最高</span><b>${esc(num(d.maxSpeed, 0))}<small>km/h</small></b></div>
+            <div><span>能耗</span><b>${esc(num(d.tripEnergyConsumption, 1))}<small>kWh</small></b></div>
+            <div><span>NOA</span><b>${noaKm > 0 ? `${esc(num(noaKm, 1))}<small>km</small>` : '—'}</b></div>
           </div>
+          ${(perf.length || eperf.length) ? `<div class="trip-perf">
+            <div class="trip-perf-main">
+              ${perfRow('能耗', eperf, '%', '能耗构成')}
+              ${perf.length ? `<div class="perf-extra${expanded ? '' : ' hidden'}">${perfRow('评分', perf, '', '驾驶评分')}</div>` : ''}
+            </div>
+            ${perf.length ? `<button type="button" class="expand-btn${expanded ? ' open' : ''}" data-expand="${esc(d.tripId)}" aria-label="${expanded ? '收起评分' : '展开评分'}" title="${expanded ? '收起评分' : '展开评分'}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${expanded ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'}"/></svg></button>` : ''}
+          </div>` : ''}
         </div>`;
       });
+      $('#tripListMeta').textContent = `共 ${filtered.length} 条` + (filtered.length > 4 ? '' : '');
       $('#tripTableWrap').innerHTML = cards.length
-        ? `<div class="trip-cards">${cards.join('')}</div>`
-        : empty(details.length ? '当前筛选范围内暂无行程' : '暂无行程明细，请先同步');
+        ? `<div class="trip-cards trip-cards-list">${cards.join('')}</div>`
+        : `<p class="note empty-inline">${details.length ? '当前筛选范围内暂无行程' : '暂无行程明细，请先同步'}</p>`;
+      $('#tripNote').textContent = `共 ${filtered.length} 条行程；详情与轨迹由小米接口按最近 365 天保留，更早数据可在导入备份后查看。`;
       $$('.trip-card', $('#tripTableWrap')).forEach(el => el.onclick = () => {
         state.selectedTripId = el.dataset.trip;
-        $$('.trip-card.sel', $('#tripTableWrap')).forEach(x => x.classList.remove('sel'));
-        el.classList.add('sel');
+        $$('.trip-card', $('#tripTableWrap')).forEach(x => x.classList.toggle('sel', x === el));
         const cur = details.find(d => String(d.tripId) === String(state.selectedTripId)) || null;
-        paintDetail(cur);
         if (state.config.mapEnabled) paintTrack(cur);
+      });
+      $$('.expand-btn', $('#tripTableWrap')).forEach(btn => btn.onclick = ev => {
+        ev.stopPropagation();
+        const id = btn.dataset.expand;
+        const card = btn.closest('.trip-card');
+        const extra = card?.querySelector('.perf-extra');
+        if (!extra) return;
+        const open = !state.tripExpanded.has(id);
+        if (open) state.tripExpanded.add(id); else state.tripExpanded.delete(id);
+        extra.classList.toggle('hidden', !open);
+        btn.classList.toggle('open', open);
+        btn.setAttribute('aria-label', open ? '收起评分' : '展开评分');
+        const path = btn.querySelector('path');
+        if (path) path.setAttribute('d', open ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6');
       });
       return selected;
     };
@@ -509,12 +657,12 @@ async function render() {
       const box = $('#tripDateSelects');
       if (!box) return;
       const years = yearsOf();
-      const months = monthsOf(tf.y);
-      const days = (tf.y !== 'all' && tf.m !== 'all') ? allDays.filter(x => x.startsWith(`${tf.y}-${tf.m}`)) : [];
+      const mons = monthsOf(tf.y);
+      const dys = (tf.y !== 'all' && tf.m !== 'all') ? allDays.filter(x => x.startsWith(`${tf.y}-${tf.m}`)) : [];
       box.innerHTML = `
         <select id="tripY" aria-label="年份"><option value="all" ${tf.y === 'all' ? 'selected' : ''}>全部年份</option>${years.map(y => `<option value="${y}" ${tf.y === y ? 'selected' : ''}>${y}年</option>`).join('')}</select>
-        <select id="tripM" aria-label="月份"><option value="all" ${tf.m === 'all' ? 'selected' : ''}>全部月份</option>${months.map(m => `<option value="${m}" ${tf.m === m ? 'selected' : ''}>${tf.y === 'all' ? '' : tf.y + '年'}${m}月</option>`).join('')}</select>
-        <select id="tripD" aria-label="日期" ${days.length ? '' : 'disabled'}><option value="all" ${tf.d === 'all' ? 'selected' : ''}>全部日期</option>${days.map(x => `<option value="${x}" ${tf.d === x ? 'selected' : ''}>${x.slice(5)}</option>`).join('')}</select>`;
+        <select id="tripM" aria-label="月份"><option value="all" ${tf.m === 'all' ? 'selected' : ''}>全部月份</option>${mons.map(m => `<option value="${m}" ${tf.m === m ? 'selected' : ''}>${tf.y === 'all' ? '' : tf.y + '年'}${m}月</option>`).join('')}</select>
+        <select id="tripD" aria-label="日期" ${dys.length ? '' : 'disabled'}><option value="all" ${tf.d === 'all' ? 'selected' : ''}>全部日期</option>${dys.map(x => `<option value="${x}" ${tf.d === x ? 'selected' : ''}>${x.slice(5)}</option>`).join('')}</select>`;
       $('#tripY').onchange = e => { tf.y = e.target.value; tf.m = 'all'; tf.d = 'all'; normalizeDate(); paintDateSelects(); apply(); };
       $('#tripM').onchange = e => { tf.m = e.target.value; tf.d = 'all'; normalizeDate(); paintDateSelects(); apply(); };
       $('#tripD').onchange = e => { tf.d = e.target.value; normalizeDate(); paintDateSelects(); apply(); };
@@ -523,18 +671,17 @@ async function render() {
       const map = await mountMap($('#tripMap'));
       if (seq !== renderSeq) { destroyMap(); return; }
       if (map) {
-        const title = $('#tripMapCard h3');
-        if (title) title.textContent = '行程轨迹地图 · ' + map.engine;
+        const meta = $('#tripMapMeta');
+        if (meta) meta.textContent = map.engine;
       }
     }
     const apply = () => {
       const sel = paintKpisAndTable();
-      paintDetail(sel);
       if (state.config.mapEnabled) paintTrack(sel);
     };
     $$('[data-filter]', c).forEach(b => b.onclick = () => {
       state.tripFilter = b.dataset.filter;
-      $$('[data-filter]', c).forEach(x => x.classList.toggle('primary', x === b));
+      $$('[data-filter]', c).forEach(x => x.classList.toggle('active', x === b));
       apply();
     });
     normalizeDate();
@@ -548,6 +695,7 @@ async function render() {
     const shown = charges.filter(x => cf === 'all' || (cf === 'DC' ? x.type === 'DC' : x.type !== 'DC'));
     const totalEnergy = shown.reduce((s, x) => s + Number(x.energy || 0), 0);
     const totalDuration = shown.reduce((s, x) => s + Number(x.duration || 0), 0); // 小米 duration 单位为秒
+    const batteryEnergy = shown.reduce((s, x) => s + Number(x.batteryEnergy || 0), 0);
     const dc = shown.filter(x => x.type === 'DC').length;
     const byMonth = {};
     for (const x of shown) { const m = String(x.date || '').slice(0, 7); byMonth[m] = (byMonth[m] || 0) + Number(x.energy || 0); }
@@ -574,15 +722,23 @@ async function render() {
       </div>`;
     });
     c.innerHTML = `
-      <div class="kpis">
-        ${kpi('充电次数', shown.length, '快充 ' + dc + ' 次 · 慢充 ' + (shown.length - dc) + ' 次', '次')}
-        ${kpi('总充电电量', num(totalEnergy, 1), '原始 energy 字段汇总', 'kWh')}
-        ${kpi('累计充电时长', num(totalDuration / 3600, 1), '原始 duration 字段（秒）', '小时')}
-        ${kpi('入电池电量', num(shown.reduce((s, x) => s + Number(x.batteryEnergy || 0), 0), 1), '原始 batteryEnergy 字段', 'kWh')}
+      <div class="chips">
+        ${chipBtn('cf', 'all', '全部记录', cf === 'all')}
+        ${chipBtn('cf', 'DC', '快充', cf === 'DC')}
+        ${chipBtn('cf', 'AC', '慢充', cf === 'AC')}
       </div>
-      <div class="toolbar">${[['all', '全部记录'], ['DC', '快充'], ['AC', '慢充']].map(([k, label]) => `<button class="btn ${cf === k ? 'primary' : ''}" data-cf="${k}">${label}</button>`).join('')}</div>
+      <div class="kpis">
+        ${kpi('充电次数', shown.length, `快充 ${dc} 次 · 慢充 ${shown.length - dc} 次`, '次')}
+        ${kpi('总充电电量', num(totalEnergy, 1), '所选记录合计', 'kWh')}
+        ${kpi('累计充电时长', num(totalDuration / 3600, 1), '按充电时长汇总', '小时')}
+        ${kpi('入电池电量', num(batteryEnergy, 1), '充入电池合计', 'kWh')}
+      </div>
       <div class="card"><h3>月度充电电量（kWh）</h3>${bars(Object.entries(byMonth).sort((a, b) => a[0].localeCompare(b[0])).map(([m, e]) => ({ m, e })), x => x.m.slice(2).replace('-', '/'), x => x.e, 12, ' kWh')}</div>
-      ${cards.length ? `<div class="record-cards">${cards.join('')}</div>` : empty('暂无充电记录，请先同步')}`;
+      <div class="card">
+        <div class="card-head"><h3>充电记录</h3>${shown.length ? `<span class="card-meta">共 ${shown.length} 条</span>` : ''}</div>
+        ${cards.length ? `<div class="record-list">${cards.join('')}</div>` : '<p class="note empty-inline">暂无充电记录，请先同步</p>'}
+      </div>
+      <p class="note page-note">充电记录由小米接口返回，实测仅保留约 5 个月；更早记录可在导入备份后查看。</p>`;
     $$('[data-cf]', c).forEach(b => b.onclick = () => { state.chargeFilter = b.dataset.cf; render(); });
     bindBars(c);
     return;
@@ -611,7 +767,6 @@ async function render() {
     const years = [...new Set(allDays.map(x => x.slice(0, 4)))].sort().reverse();
     const monthsOf = y => [...new Set(allDays.filter(x => y === 'all' || x.startsWith(y)).map(x => x.slice(5, 7)))].sort();
     const daysOf = (y, m) => allDays.filter(x => (y === 'all' || x.startsWith(y)) && (m === 'all' || x.slice(5, 7) === m));
-    // 月份/日期选项合法性回退
     const monthOptions = monthsOf(f.y);
     if (f.m !== 'all' && !monthOptions.includes(f.m)) f.m = 'all';
     const dayOptions = (f.y !== 'all' && f.m !== 'all') ? allDays.filter(x => x.startsWith(`${f.y}-${f.m}`)) : [];
@@ -619,17 +774,12 @@ async function render() {
     const filteredDays = daysOf(f.y, f.m).filter(x => f.d === 'all' || x === f.d);
     if (!state.fpSelectedDays) state.fpSelectedDays = new Set(filteredDays);
     else {
-      // 清理已不在当前筛选范围内的选择
       state.fpSelectedDays = new Set([...state.fpSelectedDays].filter(x => filteredDays.includes(x)));
       if (!state.fpSelectedDays.size && filteredDays.length) filteredDays.forEach(x => state.fpSelectedDays.add(x));
     }
-    const selectedDetails = filteredDays.filter(x => state.fpSelectedDays.has(x)).flatMap(x => dayMap.get(x).trips);
 
     c.innerHTML = `
       ${tripSeg('footprint')}
-      <div class="card"><h3>行程统计</h3>
-        <div class="fp-stats" id="fpStats"></div>
-      </div>
       <div class="card">
         <h3>筛选行程</h3>
         <div class="fp-selects">
@@ -637,18 +787,26 @@ async function render() {
           <select id="fpM"><option value="all" ${f.m === 'all' ? 'selected' : ''}>全部月份</option>${monthOptions.map(m => `<option value="${m}" ${f.m === m ? 'selected' : ''}>${f.y === 'all' ? '' : f.y + '年'}${m}月</option>`).join('')}</select>
           <select id="fpD" ${dayOptions.length ? '' : 'disabled'}><option value="all" ${f.d === 'all' ? 'selected' : ''}>全部日期</option>${dayOptions.map(x => `<option value="${x}" ${f.d === x ? 'selected' : ''}>${x.slice(5)}</option>`).join('')}</select>
         </div>
-        <div class="fp-list-head">
+      </div>
+      <div class="card">
+        <h3>行程统计</h3>
+        <div class="fp-stats" id="fpStats"></div>
+      </div>
+      <div class="card" id="fpMapCard">
+        <div class="card-head"><h3>足迹地图</h3><span class="card-meta" id="fpMapMeta">${state.config.mapEnabled ? '加载中…' : '已关闭'}</span></div>
+        ${state.config.mapEnabled ? '<div id="footprintMap" class="map-box"></div>' : '<p class="note">到「设置」开启地图显示。</p>'}
+      </div>
+      <div class="card">
+        <div class="card-head">
           <h3>每日行程</h3>
-          <div class="fp-day-actions"><button class="link-btn" data-dayact="all">全选</button><i>|</i><button class="link-btn" data-dayact="invert">反选</button><i>|</i><button class="link-btn" data-dayact="none">取消</button></div>
+          <div class="fp-day-actions"><button class="link-btn" data-dayact="all" type="button">全选</button><i>|</i><button class="link-btn" data-dayact="invert" type="button">反选</button><i>|</i><button class="link-btn" data-dayact="none" type="button">取消</button></div>
         </div>
+        <div class="fp-day-meta" id="fpDayMeta"></div>
         <div class="scroll-list" id="fpDayList"></div>
       </div>
-      <div class="grid2">
-        <div class="card" id="fpMapCard"><h3>足迹地图 · ${state.config.mapEnabled ? esc(state.map?.engine || '加载中…') : '已关闭'}</h3>
-          ${state.config.mapEnabled ? '<div id="footprintMap" class="map-box"></div>' : '<p class="muted">到「设置」开启地图显示。</p>'}
-          <div class="map-toolbar"><span class="muted map-hint" id="fpMapHint"></span></div>
-        </div>
-        <div class="card"><h3>常去地点</h3><div class="scroll-list" id="fpPlaces"></div></div>
+      <div class="card">
+        <div class="card-head"><h3>常去地点</h3><span class="card-meta" id="fpPlacesMeta"></span></div>
+        <div class="scroll-list" id="fpPlaces"></div>
       </div>`;
     bindTripSeg(c);
 
@@ -674,8 +832,10 @@ async function render() {
     };
     const paintDayList = () => {
       const box = $('#fpDayList');
+      const meta = $('#fpDayMeta');
       if (!box) return;
-      if (!filteredDays.length) { box.innerHTML = '<p class="muted empty-inline">当前筛选范围内暂无行程</p>'; return; }
+      if (meta) meta.textContent = filteredDays.length ? `共 ${filteredDays.length} 天${filteredDays.length > 5 ? '，上下滑动查看' : ''}` : '';
+      if (!filteredDays.length) { box.innerHTML = '<p class="note empty-inline">当前筛选范围内暂无行程</p>'; return; }
       box.innerHTML = filteredDays.map(day => {
         const g = dayMap.get(day);
         const avg = g.min > 0 ? g.km / (g.min / 60) : 0;
@@ -684,7 +844,7 @@ async function render() {
           <input type="checkbox" data-day="${esc(day)}" ${on ? 'checked' : ''} />
           <div class="day-main">
             <div class="day-top"><b>${esc(day)} ${esc(WD[new Date(day + 'T00:00:00').getDay()])}</b><span class="day-km">${esc(num(g.km, 1))} km</span></div>
-            <div class="day-sub">${g.count} 次行程 · 平均 ${esc(num(avg, 1))} km/h · 最高 ${esc(num(g.maxSpd, 0))} km/h</div>
+            <div class="day-sub"><span>${g.count} 次行程</span><span>均速 ${esc(num(avg, 1))} km/h</span><span>最高 ${esc(num(g.maxSpd, 0))} km/h</span></div>
           </div>
         </label>`;
       }).join('');
@@ -695,49 +855,37 @@ async function render() {
     };
     const paintPlaces = list => {
       const box = $('#fpPlaces');
+      const meta = $('#fpPlacesMeta');
       if (!box) return;
       const places = {};
       for (const d of list) {
         for (const p of [d.tripStartLocation, d.tripEndLocation]) if (p) places[p] = (places[p] || 0) + 1;
       }
       const top = Object.entries(places).sort((a, b) => b[1] - a[1]);
+      if (meta) meta.textContent = top.length ? `共 ${top.length} 处` : '';
       box.innerHTML = top.length
         ? top.map(([p, n], idx) => `<div class="place-row"><span class="place-idx">${idx + 1}</span><span class="place-name">${esc(p)}</span><b>${n} 次</b></div>`).join('')
-        : '<p class="muted empty-inline">暂无地点数据</p>';
+        : '<p class="note empty-inline">暂无地点数据</p>';
     };
     const paintMapLocal = () => {
       const map = state.map;
       if (!map || !state.config.mapEnabled) return;
       const tracks = geoTracks(geo, { days: state.fpSelectedDays });
       map.setTracks(tracks);
-      const title = $('#fpMapCard h3');
-      if (title) title.textContent = '足迹地图 · ' + map.engine + ' · ' + tracks.length + ' 条轨迹';
-      const hint = $('#fpMapHint');
-      if (hint) hint.textContent = `已选 ${state.fpSelectedDays.size} 天 · ${tracks.length} 条行程轨迹（点击起终点可看地点）`;
+      const meta = $('#fpMapMeta');
+      if (meta) meta.textContent = `已选 ${state.fpSelectedDays.size} 天，${tracks.length} 条轨迹`;
     };
     const refresh = () => {
       const list = filteredDays.filter(x => state.fpSelectedDays.has(x)).flatMap(x => dayMap.get(x)?.trips || []);
       paintStats(list);
-      paintPlaces(list);
       paintDayList();
+      paintPlaces(list);
       paintMapLocal();
     };
 
-    $('#fpY').onchange = e => {
-      f.y = e.target.value; f.m = 'all'; f.d = 'all';
-      state.fpSelectedDays = null;
-      render();
-    };
-    $('#fpM').onchange = e => {
-      f.m = e.target.value; f.d = 'all';
-      state.fpSelectedDays = null;
-      render();
-    };
-    $('#fpD').onchange = e => {
-      f.d = e.target.value;
-      state.fpSelectedDays = null;
-      render();
-    };
+    $('#fpY').onchange = e => { f.y = e.target.value; f.m = 'all'; f.d = 'all'; state.fpSelectedDays = null; render(); };
+    $('#fpM').onchange = e => { f.m = e.target.value; f.d = 'all'; state.fpSelectedDays = null; render(); };
+    $('#fpD').onchange = e => { f.d = e.target.value; state.fpSelectedDays = null; render(); };
     $$('[data-dayact]', c).forEach(b => b.onclick = () => {
       const act = b.dataset.dayact;
       if (act === 'all') state.fpSelectedDays = new Set(filteredDays);
@@ -748,6 +896,10 @@ async function render() {
     if (state.config.mapEnabled && $('#footprintMap')) {
       const map = await mountMap($('#footprintMap'));
       if (seq !== renderSeq) { destroyMap(); return; }
+      if (map) {
+        const meta = $('#fpMapMeta');
+        if (meta) meta.textContent = map.engine;
+      }
     }
     refresh();
     return;
@@ -762,6 +914,7 @@ async function render() {
     }
     const ex = state.extremes || { items: [] };
     const exItems = ex.items || [];
+    const monthsDesc = months.slice().reverse();
     const exCard = it => {
       const val = typeof it.value === 'number' ? num(it.value, it.digits ?? 1) : String(it.value);
       const sub = `${it.date} · ${it.from || '—'} → ${it.to || '—'}`;
@@ -776,14 +929,7 @@ async function render() {
       if (!list.length) return '';
       return `<div class="extreme-group"><h4>${esc(title)}</h4><div class="extremes-grid">${list.map(exCard).join('')}</div></div>`;
     };
-    const exCardHtml = exItems.length ? `<div class="card"><h3>行程之最</h3>
-      <p class="note">基于已入库 ${esc(ex.total ?? exItems.length)} 条行程详情计算${ex.speedMinKm ? `；最高速度仅统计 ${esc(ex.speedMinKm)} km 以上行程，避免短途 GPS 跳变` : ''}。点击卡片可查看对应行程。</p>
-      ${exGroup('里程与时长', ['longest', 'shortest', 'longestTime', 'shortestTime'])}
-      ${exGroup('出发与抵达', ['earliestStart', 'latestStart', 'earliestEnd', 'latestEnd'])}
-      ${exGroup('速度', ['topSpeed', 'fastestAvg', 'slowestAvg'])}
-    </div>` : '';
-    const monthsDesc = months.slice().reverse();
-    const cards = monthsDesc.map(m => {
+    const monthCards = monthsDesc.map(m => {
       const cs = m.commonStats || {}, es = m.energyStats || {}, ds = m.dayStats || {};
       const ym = String(m.month || m.key || '');
       return `<div class="record-card">
@@ -796,18 +942,35 @@ async function render() {
         </div>
         <div class="month-grid">
           <div><span>活跃天数</span><b>${esc(cs.availDays ?? '—')} 天</b></div>
-          <div><span>平均能耗</span><b>${esc(num(es.avgEnergyConsumption, 1))}</b></div>
-          <div><span>最佳能耗</span><b>${esc(num(es.bestEnergyConsumption, 1))}</b></div>
+          <div><span>平均能耗</span><b>${esc(num(es.avgEnergyConsumption, 1))} kWh/100km</b></div>
+          <div><span>最佳能耗</span><b>${esc(num(es.bestEnergyConsumption, 1))} kWh/100km</b></div>
           <div><span>总耗电</span><b>${esc(num(es.totalEnergyConsumption, 1))} kWh</b></div>
           <div><span>单次最远</span><b>${esc(num(ds.maxTripMileage, 1))} km</b></div>
         </div>
       </div>`;
     });
+    const tab = state.effTab === 1 ? 1 : 0;
     c.innerHTML = `
-      ${exCardHtml}
-      <div class="card"><h3>月度里程趋势（km）</h3>${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 14, ' km')}</div>
-      ${cards.length ? `<div class="record-cards">${cards.join('')}</div>` : empty('暂无月度统计，请先同步')}`;
+      ${segTabs('eftab', [[0, '月度统计'], [1, '行程之最']], tab)}
+      ${tab === 0 ? `
+        ${monthsDesc.length ? '' : empty('暂无月度统计，请先同步')}
+        <div class="card">
+          <div class="card-head"><h3>月度里程趋势（km）</h3></div>
+          ${bars(months, x => String(x.month || x.key).slice(2, 4) + '/' + String(x.month || x.key).slice(4, 6), x => Number(x.commonStats?.monthMileage || 0), 14, ' km')}
+        </div>
+        ${monthCards.length ? `<div class="record-cards record-cards-list">${monthCards.join('')}</div>` : ''}
+        <p class="note page-note">月度统计由小米接口保留约 14 个月；更早月份可在导入备份后查看。</p>` : `
+        ${exItems.length ? `<div class="card">
+          <div class="card-head"><h3>行程之最</h3><span class="card-meta">基于 ${esc(ex.total ?? exItems.length)} 条行程详情</span></div>
+          <p class="note">最高速度仅统计 ${esc(num(ex.speedMinKm || 10, 0))} km 以上行程，避免短途 GPS 跳变。</p>
+          ${exGroup('里程与时长', ['longest', 'shortest', 'longestTime', 'shortestTime'])}
+          ${exGroup('出发与抵达', ['earliestStart', 'latestStart', 'earliestEnd', 'latestEnd'])}
+          ${exGroup('速度与能耗', ['topSpeed', 'fastestAvg', 'slowestAvg', 'maxEnergy', 'minEnergy', 'bestEfficiency', 'worstEfficiency'])}
+          ${exGroup('驾驶评分', ['bestSafety', 'bestEcoScore', 'bestSmart'])}
+        </div>
+        <p class="note page-note">点击任一卡片可跳转到对应行程，并自动定位当天筛选。</p>` : empty('暂无可统计的行程之最，请先同步')}`}`;
     bindBars(c);
+    $$('[data-eftab]', c).forEach(b => b.onclick = async () => { state.effTab = Number(b.dataset.eftab); await render(); });
     $$('.extreme-card', c).forEach(el => el.onclick = async () => {
       const date = el.dataset.date || '';
       state.selectedTripId = el.dataset.trip || '';
@@ -819,134 +982,99 @@ async function render() {
     return;
   }
 
-  if (v === 'status') {
-    const gearMap = { 0: 'P', 1: 'R', 2: 'N', 3: 'D' };
-    const gearText = st.gear == null ? '—' : (gearMap[st.gear] ?? String(st.gear));
-    const onOff = val => val == null ? '—' : (Number(val) ? '开启' : '关闭');
-    const lockText = st.lock == null ? '—' : st.lock === 1 ? '已解锁' : st.lock === 2 ? '已锁定' : `状态 ${st.lock}`;
-    const lockTone = st.lock === 2 ? 'ok' : st.lock === 1 ? 'warn' : '';
-    const trunkText = st.trunk == null ? '—' : st.trunk === 0 ? '关闭' : st.trunk === 6 ? '开启' : st.trunk === 2 ? '正在关闭' : st.trunk === 5 ? '正在开启' : `状态 ${st.trunk}`;
-    const trunkTone = st.trunk === 0 ? '' : st.trunk === 6 ? 'warn' : '';
-    const winText = val => val == null ? '—' : Number(val) === 0 ? '关闭' : `开启 ${num(val, 0)}%`;
-    const winTone = val => val == null ? '' : (Number(val) === 0 ? '' : 'warn');
-    const tire = st.tireKpa || {};
-    const tireCard = (label, val) => infoCard(label, val == null ? '—' : num(val, 0), { unit: val == null ? '' : 'kPa', stat: true, tone: val != null && val < 230 ? 'warn' : '' });
-    const bootTone = Number(st.remoteStart) ? 'warn' : '';
-    const groups = [
-      { title: '电量与续航', meta: st.timestamp ? `数据时间 ${dt(st.timestamp)}` : '', items: [
-        infoCard('剩余电量', st.batteryLevel != null ? num(st.batteryLevel, 0) : '—', { unit: '%', stat: true, tone: 'data' }),
-        infoCard('预估续航', st.remainingRange != null ? num(st.remainingRange, 0) : '—', { unit: 'km', stat: true }),
-        infoCard('累计里程', st.totalMileage != null ? num(st.totalMileage, 0) : '—', { unit: 'km', stat: true }),
-        infoCard('当前车速', st.speed != null ? num(st.speed, 0) : '—', { unit: 'km/h', stat: true }),
-        infoCard('档位', gearText, { stat: true }),
-      ] },
-      { title: '空调与座舱', items: [
-        infoCard('车内温度', st.inTemp != null ? num(st.inTemp, 0) : '—', { unit: '°C', stat: true }),
-        infoCard('目标温度', st.targetTemp != null ? num(st.targetTemp, 0) : '—', { unit: '°C', stat: true }),
-        infoCard('空调', onOff(st.acOn), { tone: Number(st.acOn) ? 'ok' : '' }),
-        infoCard('空调除霜', onOff(st.defrost), { tone: Number(st.defrost) ? 'ok' : '' }),
-        infoCard('极速制冷', onOff(st.maxCool), { tone: Number(st.maxCool) ? 'ok' : '' }),
-        infoCard('极速制热', onOff(st.maxHeat), { tone: Number(st.maxHeat) ? 'ok' : '' }),
-      ] },
-      { title: '车门与车窗', items: [
-        infoCard('车门锁', lockText, { tone: lockTone }),
-        infoCard('电动后备箱', trunkText, { tone: trunkTone }),
-        infoCard('主驾车窗', winText(st.windows?.fl), { tone: winTone(st.windows?.fl) }),
-        infoCard('副驾车窗', winText(st.windows?.fr), { tone: winTone(st.windows?.fr) }),
-        infoCard('左后车窗', winText(st.windows?.rl), { tone: winTone(st.windows?.rl) }),
-        infoCard('右后车窗', winText(st.windows?.rr), { tone: winTone(st.windows?.rr) }),
-      ] },
-      { title: '胎压', items: [
-        tireCard('主驾胎压', tire.fl), tireCard('副驾胎压', tire.fr), tireCard('左后胎压', tire.rl), tireCard('右后胎压', tire.rr),
-      ] },
-      { title: '车辆状态', items: [
-        infoCard('远程启动', st.remoteStart == null ? '—' : Number(st.remoteStart) ? '已启动' : '未启动', { tone: bootTone }),
-        infoCard('上次远程启动', st.lastRemoteStart ? fmtSync(st.lastRemoteStart) : '—'),
-      ] },
-    ];
-    c.innerHTML = groups.map(g => `<div class="card"><div class="card-head"><h3>${esc(g.title)}</h3>${g.meta ? `<span class="card-meta">${esc(g.meta)}</span>` : ''}</div><div class="info-grid">${g.items.join('')}</div></div>`).join('')
-      + '<p class="note page-note">字段来自 refreshResults 的 iids 数组，每次同步刷新一次；仅展示含义已确认且有值的状态。</p>';
-    return;
-  }
-
   if (v === 'settings') {
-    const [, s, a] = await Promise.all([
-      loadRecords(state.source || ''),
-      api('/api/auth/status'),
-      api('/api/account').catch(() => ({})),
-    ]);
+    if (!state.auth) state.auth = await api('/api/auth/status');
+    const s = state.auth;
+    const a = await api('/api/account').catch(() => ({}));
     if (seq !== renderSeq) return;
     const lastSync = fmtSync(s.cursor?.lastOk || s.cursor?.lastRun);
     const totalRecords = (V.counts || []).reduce((n, x) => n + Number(x.n || 0), 0);
     const countTags = (V.counts || []).map(x => `<span class="tag"><span>${esc(x.source)}</span><b>${esc(x.n)}</b></span>`).join('');
-    const opts = ['', ...new Set(state.records.map(r => r.source))].map(x => `<option value="${esc(x)}" ${state.source === x ? 'selected' : ''}>${esc(x || '全部接口')}</option>`).join('');
+    const theme = themePref();
     c.innerHTML = `
-      <div class="grid2 settings-grid">
-        <div class="card"><h3>小米账号绑定</h3>
-          <div class="info-grid">
-            ${infoCard('绑定状态', s.bound ? '已绑定' : '未绑定', { tone: s.bound ? 'ok' : 'warn' })}
-            ${infoCard('账号 userId', s.bound ? s.userId : '—')}
-            ${infoCard('当前设备号', (s.deviceId || '').length > 14 ? s.deviceId.slice(0, 10) + '…' + s.deviceId.slice(-6) : (s.deviceId || '—'))}
-            ${infoCard('请求配置', s.apiProfile === 'android' ? 'Android App' : '网页版最小')}
-          </div>
-          <p class="muted">${s.bound ? '凭据加密存储于 D1，不进 git；其他端重新扫码可能顶替登录态，失效时在此重新绑定。' : '尚未绑定。使用小米手机上的小米汽车 App 扫码，凭据加密存储，不进 git。'}</p>
-          <div class="toolbar"><button id="qrBtn" class="btn primary">生成登录二维码</button><button id="logoutBtn" class="btn ghost">退出登录</button></div>
-          <div id="qrArea"></div>
-          <div class="identity-box">
-            <h4>登录设备身份（非扫码手动配置）</h4>
-            <p class="note">扫码成功后会列出账号常用设备，可选用当前登录小米汽车 App 的那台手机；其下两项用于非扫码方式（如抓包 serviceLoginTicketAuth）：需同时填写 deviceId 与 EUI。两项都留空并保存可清除手动配置，沿用上次设备号。</p>
-            <div class="identity-grid">
-              <label>deviceId<input id="manualDev" type="text" value="${esc(s.manualDeviceId || '')}" placeholder="an_... 或抓包获取的设备号" autocomplete="off" /></label>
-              <label>EUI<input id="manualEui" type="text" value="${esc(s.manualEui || '')}" placeholder="请求头中的 EUI" autocomplete="off" /></label>
-            </div>
-            <div class="toolbar"><button id="manualSave" class="btn">保存并应用</button><button id="manualClear" class="btn ghost">清除手动配置</button></div>
-            <p id="manualMsg" class="note"></p>
-          </div>
+      <div class="card">
+        <h3>小米账号绑定</h3>
+        <div class="info-grid">
+          ${infoCard('绑定状态', s.bound ? '已绑定' : '未绑定', { tone: s.bound ? 'ok' : 'warn' })}
+          ${infoCard('登录态', s.bound ? '云端加密存储' : (state.views ? '仅查看本地数据' : '—'))}
+          ${infoCard('当前设备号', (s.deviceId || '').length > 14 ? s.deviceId.slice(0, 10) + '…' + s.deviceId.slice(-6) : (s.deviceId || '—'))}
+          ${infoCard('请求配置', s.apiProfile === 'android' ? 'Android App' : '网页版最小')}
         </div>
-        <div class="card"><h3>同步状态</h3>
-          <div class="info-grid">
-            ${infoCard('最后同步', lastSync)}
-            ${infoCard('当前阶段', stageLabel(s.cursor?.phase))}
-            ${infoCard('原始记录', totalRecords, { unit: '条' })}
-            ${infoCard('自动同步', '每小时')}
-          </div>
-          <div class="tag-row">${countTags || '<span class="muted">暂无原始记录</span>'}</div>
-          <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
-          <p class="note">Cron 每小时自动推进，按主键去重补拉缺失历史。${s.cursor?.lastError ? '上次异常：' + esc(s.cursor.lastError) : ''}</p>
+        <p class="note">${s.bound
+          ? '凭据加密存储在 D1，不进入备份文件、日志或 git。其他端重新扫码可能顶替登录态，失效时在此重新绑定。'
+          : '当前未登录：本地历史数据仍可正常查看；重新扫码绑定后可继续同步新数据。凭据加密存储在 D1，不进入备份文件、日志或 git。'}</p>
+        <div class="toolbar toolbar-fill">
+          <button id="qrBtn" class="btn primary" type="button">${s.bound ? '重新扫码绑定' : '扫码绑定'}</button>
+          <button id="logoutBtn" class="btn" type="button" ${s.bound ? '' : 'disabled'}>退出登录</button>
         </div>
+        <button id="manualBtn" class="btn btn-block" type="button">手动配置设备</button>
+        <p class="note">扫码成功后优先列出常用设备供选择；留空沿用上次设备号，仅首次无历史设备号时自动生成。非扫码手动配置需填写 deviceId 与 EUI。</p>
+        <p id="manualMsg" class="err"></p>
       </div>
-      <div class="card"><h3>备份与导入</h3>
-        <p class="muted">导出与安卓版米车助手兼容的原始格式 JSON 并压缩为 zip；填写密码后使用 AES-256 加密（留空仅压缩不加密）。导入支持加密 zip、普通 zip 与旧版 JSON，按 (source, biz_key) 幂等合并，不删除现有数据。</p>
+
+      <div class="card">
+        <h3>同步设置</h3>
+        <div class="info-grid">
+          ${infoCard('最后同步', lastSync)}
+          ${infoCard('当前阶段', stageLabel(s.cursor?.phase))}
+          ${infoCard('原始记录', `${totalRecords} 条`)}
+        </div>
+        ${s.cursor?.lastError ? `<div class="banner err-banner inline-banner"><span>同步异常：${esc(s.cursor.lastError)}</span></div>` : ''}
+        <button id="syncNowBtn" class="btn primary btn-block" type="button" ${state.syncing ? 'disabled' : ''}>${state.syncing ? '同步中…' : '立即同步'}</button>
+        <div class="toolbar toolbar-fill">
+          <button id="openRecords" class="btn" type="button">原始记录浏览器</button>
+          <button id="countsToggle" class="btn" type="button">${state.countsOpen ? '收起各接口记录' : `各接口原始记录（${(V.counts || []).length} 类）`}</button>
+        </div>
+        ${state.countsOpen ? `<div class="tag-row count-grid">${countTags || '<span class="muted">暂无原始记录</span>'}</div>` : ''}
+        <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
+        <p class="note">Cron 每小时自动推进，按主键去重补拉缺失历史。</p>
+      </div>
+
+      <div class="card">
+        <h3>备份与数据</h3>
+        <p class="note">导出为与安卓版米车助手兼容的 JSON 并压缩为 zip；填写密码后使用 AES-256 加密（留空仅压缩不加密）。导入支持加密 zip、普通 zip 与旧版 JSON，按 (source, biz_key) 幂等合并，不删除现有数据。</p>
         <div class="toolbar backup-bar">
-          <input id="exportPwd" type="password" placeholder="导出密码（可选，AES-256 加密）" autocomplete="new-password" />
-          <button id="exportZipBtn" class="btn primary">导出备份（zip）</button>
-          <button id="importBtn" class="btn">导入备份</button>
-          <button id="exportJsonBtn" class="btn ghost">仅导出 JSON</button>
+          <input id="exportPwd" type="password" placeholder="解压密码（可留空）" autocomplete="new-password" />
+        </div>
+        <div class="toolbar toolbar-fill">
+          <button id="exportZipBtn" class="btn primary" type="button">导出备份</button>
+          <button id="importBtn" class="btn" type="button">导入备份</button>
           <input id="importFile" type="file" accept=".zip,.json,application/zip,application/json" class="hidden" />
         </div>
+        <button id="exportJsonBtn" class="btn ghost btn-block" type="button">仅导出 JSON</button>
         <p id="backupMsg" class="note">${esc(state.backupMsg || '')}</p>
       </div>
-      <div class="card"><h3>原始记录浏览器（小米原格式）</h3>
-        <div class="toolbar"><select id="srcSel">${opts}</select><span class="hint">当前显示 ${state.records.length} 条</span></div>
-        <div class="table-wrap table-scroll"><table class="record-table"><colgroup><col style="width:20%"><col style="width:27%"><col style="width:12%"><col style="width:41%"></colgroup><thead><tr><th>接口</th><th>主键</th><th>日期</th><th>原始 JSON</th></tr></thead><tbody>${state.records.slice(0, 60).map(r => `<tr><td>${esc(r.source)}</td><td>${esc(r.biz_key)}</td><td>${esc(r.occurred_on || '-')}</td><td><div class="raw">${esc(r.raw_json.slice(0, 220))}${r.raw_json.length > 220 ? '…' : ''}</div></td></tr>`).join('')}</tbody></table></div>
-      </div>
-      <div class="grid2 settings-grid">
-      <div class="card"><h3>地图与展示设置</h3>
-        <div class="kv">
-          <div><span>界面主题</span><button id="themeToggle" class="btn">${currentTheme() === 'dark' ? '深色（点击切换浅色）' : '浅色（点击切换深色）'}</button></div>
-          <div><span>显示地图</span><button id="mapToggle" class="btn ${state.config.mapEnabled ? 'primary' : ''}">${state.config.mapEnabled ? '已开启（点击关闭）' : '已关闭（点击开启）'}</button></div>
-          <div><span>行程轨迹回放</span><button id="replayToggle" class="btn ${state.config.replayEnabled ? 'primary' : ''}">${state.config.replayEnabled ? '已开启（点击关闭）' : '已关闭（点击开启）'}</button></div>
-          <div><span>地图服务</span><b>${state.config.amapKeyConfigured ? '高德 Key 已配置（可选 JS API）' : '免 Key 高德瓦片'}</b></div>
-          <div><span>当前引擎</span><b>${esc(state.map?.engine || (state.config.mapProvider === 'amap' && state.config.amapKeyConfigured ? '高德地图 JS API' : '免 Key 高德瓦片'))}</b></div>
+
+      <div class="card">
+        <h3>地图设置</h3>
+        <div class="switch-row">
+          <div class="switch-text"><b>显示地图</b><span>关闭后行程与足迹页不显示地图</span></div>
+          ${switchBtn('mapToggle', state.config.mapEnabled, '显示地图')}
         </div>
-        <div class="toolbar"><select id="mapProvider">
-          <option value="tiles" ${state.config.mapProvider !== 'amap' ? 'selected' : ''}>免 Key 高德瓦片（默认，无需密钥）</option>
-          <option value="amap" ${state.config.mapProvider === 'amap' ? 'selected' : ''}>高德官方 JS API（需 Secret Key）</option>
-        </select><button id="mapProviderSave" class="btn">保存引擎</button></div>
-        <p class="note">高德 Key 与安全密钥仅存 Cloudflare Worker Secret（AMAP_KEY / AMAP_SECURITY_CODE），不入库；关闭地图则行程与足迹页不显示地图。轨迹回放需同时启用高德官方 JS API 引擎。</p>
+        <div class="chips">
+          ${chipBtn('provider', 'tiles', '免 Key 高德瓦片', state.config.mapProvider !== 'amap')}
+          ${chipBtn('provider', 'amap', '高德官方 JS API', state.config.mapProvider === 'amap')}
+        </div>
+        ${state.config.mapProvider === 'amap' ? `<p class="note">${state.config.amapKeyConfigured ? '高德 Key 已配置，引擎切换后重建地图。' : '未配置 AMAP_KEY Secret，将回退免 Key 高德瓦片。'}</p>` : ''}
+        <div class="switch-row">
+          <div class="switch-text"><b>轨迹回放</b><span>在地图上沿轨迹逐点回放选中行程（需高德官方 JS API）</span></div>
+          ${switchBtn('replayToggle', state.config.replayEnabled, '轨迹回放')}
+        </div>
+        <p class="note">高德 Key 与安全密钥仅存 Cloudflare Worker Secret（AMAP_KEY / AMAP_SECURITY_CODE），不入库。</p>
         <p id="mapMsg" class="err"></p>
       </div>
-      <div class="card"><h3>修改管理账号</h3>
+
+      <div class="card">
+        <h3>外观主题</h3>
+        <div class="chips">
+          ${chipBtn('theme', 'system', '跟随系统', theme === 'system')}
+          ${chipBtn('theme', 'dark', '深色', theme === 'dark')}
+          ${chipBtn('theme', 'light', '浅色', theme === 'light')}
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>修改管理账号</h3>
         <form id="pwdForm" class="form">
           <label>当前用户名<input id="curUser" type="text" required autocomplete="username" value="${esc(a.username || 'admin')}" /></label>
           <label>当前密码<input id="oldPwd" type="password" required autocomplete="current-password" /></label>
@@ -958,45 +1086,28 @@ async function render() {
         <p class="note">忘记密码：用 Cloudflare API Token 运行 <code>scripts/reset-password.sh</code> 重置，无需旧密码。</p>
         <p id="pwdMsg" class="err"></p>
       </div>
+
+      <div class="card">
+        <h3>关于</h3>
+        <div class="about-row">
+          <div class="brand-mark">MI</div>
+          <div class="about-name"><b>xiaomiev-cf</b><span>个人车辆数据台账 · Web 版</span></div>
+          <button id="openAbout" class="btn" type="button">关于与更新日志</button>
+        </div>
+        <p class="note">本工具为非官方个人项目，与小米公司无任何关联或背书；仅做数据读取与展示，不包含任何控车或写操作。</p>
       </div>`;
-    $('#themeToggle').onclick = async () => {
-      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
-      await render();
-    };
+    $('#qrBtn').onclick = openQrModal;
     $('#logoutBtn').onclick = async () => {
       try { await api('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
       showLogin();
     };
-    $('#manualSave').onclick = async () => {
-      const msg = $('#manualMsg');
-      if (msg) msg.textContent = '';
-      const deviceId = ($('#manualDev')?.value || '').trim();
-      const eui = ($('#manualEui')?.value || '').trim();
-      if (!deviceId && !eui) {
-        if (msg) msg.textContent = '两项均留空；如需清除手动配置请点击「清除手动配置」';
-        return;
-      }
-      if (!deviceId || !eui) {
-        if (msg) msg.textContent = '非扫码手动配置需同时填写 deviceId 与 EUI；留空请清空两项';
-        return;
-      }
-      try {
-        const r = await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId, eui }) });
-        if (r.bindError) toast('配置已保存，但续期失败：' + r.bindError);
-        else toast(r.bound ? '已切换设备身份并续期' : '手动配置已保存，下次扫码生效');
-        await loadViews();
-        await render();
-      } catch (e) { if (msg) msg.textContent = e.message; }
-    };
-    $('#manualClear').onclick = async () => {
-      try {
-        await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId: '', eui: '' }) });
-        toast('已清除手动配置，沿用上次设备号');
-        await loadViews();
-        await render();
-      } catch (e) { const msg = $('#manualMsg'); if (msg) msg.textContent = e.message; }
-    };
+    $('#manualBtn').onclick = openManualDialog;
+    $('#syncNowBtn').onclick = () => doSync();
+    $('#openRecords').onclick = async () => { state.view = 'records'; await render(); };
+    $('#openAbout').onclick = async () => { state.view = 'about'; await render(); };
+    $('#countsToggle').onclick = async () => { state.countsOpen = !state.countsOpen; await render(); };
     $('#mapToggle').onclick = async () => {
+      $('#mapMsg').textContent = '';
       try {
         const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ mapEnabled: !state.config.mapEnabled }) });
         state.config.mapEnabled = r.mapEnabled;
@@ -1008,7 +1119,7 @@ async function render() {
     $('#replayToggle').onclick = async () => {
       $('#mapMsg').textContent = '';
       if (!state.config.amapKeyConfigured || state.config.mapProvider !== 'amap') {
-        $('#mapMsg').textContent = '需先配置高德 Key 并保存为「高德官方 JS API」引擎'; return;
+        $('#mapMsg').textContent = '需先配置高德 Key 并切换为「高德官方 JS API」引擎'; return;
       }
       try {
         const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ replayEnabled: !state.config.replayEnabled }) });
@@ -1017,17 +1128,20 @@ async function render() {
         await render();
       } catch (e) { $('#mapMsg').textContent = e.message; }
     };
-    $('#mapProviderSave').onclick = async () => {
+    $$('[data-provider]', c).forEach(b => b.onclick = async () => {
+      const provider = b.dataset.provider;
       try {
-        const provider = $('#mapProvider').value;
-        if (provider === 'amap' && !state.config.amapKeyConfigured) { $('#mapMsg').textContent = '未配置 AMAP_KEY Secret，将使用免 Key 瓦片'; }
         await api('/api/settings', { method: 'POST', body: JSON.stringify({ mapProvider: provider }) });
         state.config.mapProvider = provider;
         destroyMap();
         toast('地图引擎已切换');
         await render();
       } catch (e) { $('#mapMsg').textContent = e.message; }
-    };
+    });
+    $$('[data-theme]', c).forEach(b => b.onclick = async () => {
+      applyTheme(b.dataset.theme);
+      await render();
+    });
     $('#exportJsonBtn').onclick = () => { location.href = '/api/export'; };
     $('#exportZipBtn').onclick = exportBackupZip;
     $('#importBtn').onclick = () => {
@@ -1041,8 +1155,6 @@ async function render() {
       if (!file) return;
       await importBackupFile(file);
     };
-    $('#qrBtn').onclick = startQrLogin;
-    $('#srcSel').onchange = async e => { state.source = e.target.value; await render(); };
     $('#pwdForm').onsubmit = async e => {
       e.preventDefault();
       const msg = $('#pwdMsg'); msg.textContent = '';
@@ -1061,14 +1173,181 @@ async function render() {
     };
     return;
   }
+
+  if (v === 'records') {
+    if (!state.recordLoaded) {
+      c.innerHTML = '<div class="card empty"><div class="big">◌</div>正在读取原始记录…</div>';
+      await loadRecordView(state.recordSource, false);
+      state.recordLoaded = true;
+      if (seq !== renderSeq) return;
+    }
+    const sources = (V.counts || []).map(x => x.source).filter(Boolean);
+    const srcList = [...new Set([...sources, 'getUserCarListV3', 'queryTripMonths', 'queryMonthStats', 'trip/dataPage', 'trip/list', 'trip/detail', 'trip/track', 'queryChargeMonths', 'charge/month', 'charge/record', 'parking-spot', 'refreshResults'])];
+    const rows = state.recordList || [];
+    const cards = rows.map((r, idx) => {
+      const raw = String(r.raw_json || '');
+      const key = `${r.source}::${r.biz_key}`;
+      const expanded = state.recExpanded.has(key);
+      const bodyText = expanded
+        ? (raw.length > 6000 ? raw.slice(0, 6000) + `\n…（内容较长，已展示前 6000 字符，共 ${raw.length} 字符）` : raw)
+        : raw.slice(0, 240) + (raw.length > 240 ? '…' : '');
+      return `<div class="raw-card" data-rec="${idx}">
+        <div class="raw-top"><b class="raw-source">${esc(r.source)}</b><span class="raw-date">${esc(r.occurred_on || '—')}</span></div>
+        <div class="raw-key">${esc(r.biz_key)}</div>
+        <pre class="raw-json">${esc(bodyText)}</pre>
+        <div class="raw-foot">
+          <span class="link-btn">${expanded ? '点击收起' : '点击展开完整 JSON'}</span>
+          ${expanded ? `<button type="button" class="copy-btn" data-copy="${idx}">复制完整 JSON</button>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    c.innerHTML = `
+      <div class="chips chips-scroll">
+        ${chipBtn('rsrc', '', '全部接口', state.recordSource === '')}
+        ${srcList.map(s => chipBtn('rsrc', s, s, state.recordSource === s)).join('')}
+      </div>
+      <p class="note">共 ${state.recordTotal} 条，已加载 ${rows.length} 条（按原格式保留，未裁剪字段）</p>
+      ${state.recLoading && !rows.length ? '<div class="card empty"><div class="big">◌</div>正在读取原始记录…</div>' : ''}
+      ${(!state.recLoading && !rows.length) ? empty('暂无原始记录，请先同步或导入备份') : `<div class="raw-list">${cards}</div>`}
+      ${rows.length < state.recordTotal ? `<button id="loadMoreRec" class="btn btn-block" type="button" ${state.recLoading ? 'disabled' : ''}>${state.recLoading ? '加载中…' : '加载更多'}</button>` : ''}
+      <p class="note page-note">原始记录用于核对与导出备份；普通查看请使用总览、行程等页面。</p>`;
+    $$('[data-rsrc]', c).forEach(b => b.onclick = async () => {
+      state.recordSource = b.dataset.rsrc || '';
+      state.recExpanded = new Set();
+      state.recordLoaded = false;
+      await render();
+    });
+    $$('.raw-card', c).forEach(el => el.onclick = ev => {
+      if (ev.target.closest('[data-copy]')) return;
+      const r = rows[Number(el.dataset.rec)];
+      if (!r) return;
+      const key = `${r.source}::${r.biz_key}`;
+      if (state.recExpanded.has(key)) state.recExpanded.delete(key); else state.recExpanded.add(key);
+      render();
+    });
+    $$('[data-copy]', c).forEach(btn => btn.onclick = async ev => {
+      ev.stopPropagation();
+      const r = rows[Number(btn.dataset.copy)];
+      if (!r) return;
+      try {
+        await navigator.clipboard.writeText(String(r.raw_json || ''));
+        toast('已复制完整 JSON');
+      } catch { toast('复制失败，请手动选择文本复制'); }
+    });
+    const more = $('#loadMoreRec');
+    if (more) more.onclick = async () => {
+      await loadRecordView(state.recordSource, true);
+      await render();
+    };
+    return;
+  }
+
+  if (v === 'about') {
+    c.innerHTML = `
+      <div class="card about-hero">
+        <div class="about-row">
+          <div class="brand-mark big">MI</div>
+          <div class="about-name"><b>xiaomiev-cf</b><span>个人车辆数据台账 · Web 版</span></div>
+        </div>
+        <div class="pills"><span class="pill on">Cloudflare Workers</span><span class="pill">D1 原始留档</span><span class="pill warn">非官方工具</span></div>
+      </div>
+      <div class="card">
+        <h3>应用介绍</h3>
+        <p class="note">xiaomiev-cf 是一款面向小米汽车车主的个人数据台账。通过小米账号扫码绑定后，由 Cloudflare Worker 定时直连小米汽车接口，把车辆、行程、充电、月度统计与实时车况按原始格式留档到 D1，并在页面即时统计展示。</p>
+        <p class="note">主要功能：扫码与设备身份绑定、每小时自动同步、总览 KPI 与累计里程曲线、行程与轨迹地图回放、足迹与常去地点、充电记录、月度统计与行程之最、实时车况、原始记录浏览、加密备份导出导入。</p>
+      </div>
+      <div class="card">
+        <h3>隐私与安全</h3>
+        <p class="note">小米登录凭据经 AES-GCM 加密后存入你的 D1，密钥只来自 Worker Secret；管理密码只保存摘要；任何令牌、账号信息均不入库、不进 git，也不会随备份导出。</p>
+      </div>
+      <div class="card">
+        <h3>版本信息</h3>
+        <div class="info-grid">
+          ${infoCard('部署方式', 'Cloudflare Workers + D1')}
+          ${infoCard('数据来源', '小米汽车接口（直连）')}
+          ${infoCard('开源协议', 'MIT')}
+          ${infoCard('项目仓库', 'github.com/wilsonwys/xiaomiev-cf')}
+        </div>
+        <p class="note">仓库：<a href="https://github.com/wilsonwys/xiaomiev-cf" target="_blank" rel="noopener">github.com/wilsonwys/xiaomiev-cf</a></p>
+      </div>
+      <div class="card">
+        <h3>免责声明</h3>
+        <p class="note">本项目为非官方个人工具，与小米公司无任何关联或背书。小米汽车接口非公开协议，存在接口变更、账号风控或失效的风险；使用产生的任何后果由使用者自行承担。当前版本仅做数据读取与展示，不包含任何控车或写操作。</p>
+      </div>
+      <div class="card">
+        <h3>更新日志</h3>
+        <ul class="changelog">
+          <li><b>App 风格界面与登录增强</b><p>底部五项导航、右上角同步/设置图标；扫码后选择常用设备身份、手动 deviceId + EUI；401 自动恢复阶梯。</p></li>
+          <li><b>备份与导入</b><p>导出 zip（可选 AES-256 加密），导入加密/普通 zip 与旧版 JSON，按 (source, biz_key) 幂等合并。</p></li>
+          <li><b>同步稳定性</b><p>365 天前已确认无明细的活跃日跳过；同步时间按北京时间展示。</p></li>
+          <li><b>数据展示</b><p>胎压统一 kPa、月度统计倒序、行程之最；累计里程增长曲线与近 12 个月里程趋势。</p></li>
+        </ul>
+      </div>`;
+    return;
+  }
 }
 
-async function loadRecords(source = '') {
-  const d = await api(`/api/records?source=${encodeURIComponent(source)}&limit=60`);
-  state.records = d.rows || []; state.source = source;
+async function loadRecordView(source = '', append = false) {
+  state.recLoading = true;
+  if (!append) { state.recordList = []; state.recordTotal = 0; }
+  try {
+    const offset = append ? state.recordList.length : 0;
+    const d = await api(`/api/records?source=${encodeURIComponent(source)}&limit=20&offset=${offset}`);
+    state.recordList = append ? [...state.recordList, ...(d.rows || [])] : (d.rows || []);
+    state.recordTotal = Number(d.total || 0);
+  } catch (e) {
+    toast('读取原始记录失败：' + e.message);
+  } finally {
+    state.recLoading = false;
+  }
 }
 
+function openSettings() {
+  if (state.view === 'settings') return;
+  state.settingsReturn = TABS.includes(state.view) ? (state.view === 'footprint' ? 'trips' : state.view) : 'dashboard';
+  state.view = 'settings';
+  render();
+}
+
+// 扫码登录弹窗
 let qrSeq = 0;
+function closeQrModal() {
+  qrSeq++;
+  const d = $('#qrDialog');
+  if (d) d.classList.add('hidden');
+  const area = $('#qrArea');
+  if (area) area.innerHTML = '';
+}
+function openQrModal() {
+  const d = $('#qrDialog');
+  if (!d) return;
+  d.classList.remove('hidden');
+  startQrLogin();
+}
+async function startQrLogin() {
+  const area = $('#qrArea');
+  if (!area) return;
+  const seq = ++qrSeq;
+  area.innerHTML = '<p class="note center">正在获取二维码…</p>';
+  try {
+    const q = await api('/api/auth/qr-init', { method: 'POST' });
+    if (seq !== qrSeq || !$('#qrArea')) return;
+    area.innerHTML = `<div class="qr-box"><img src="${esc(q.qr)}" alt="小米登录二维码" /><p class="note">用小米汽车 App 扫码并确认设备 · ${q.timeout}s</p><p class="note">无法扫码？<a href="${esc(q.loginUrl)}" target="_blank" rel="noopener">打开登录链接</a></p></div>`;
+    const deadline = Date.now() + q.timeout * 1000;
+    const poll = async () => {
+      if (seq !== qrSeq) return;
+      if (Date.now() > deadline) { const a = $('#qrArea'); if (a) a.insertAdjacentHTML('beforeend', '<p class="err center">二维码已过期，请点击刷新二维码</p>'); return; }
+      try {
+        const r = await api('/api/auth/qr-poll', { method: 'POST' });
+        if (seq !== qrSeq) return;
+        if (r.scanned) { closeQrModal(); openDeviceDialog(r); return; }
+      } catch (e) { const a = $('#qrArea'); if (a) a.insertAdjacentHTML('beforeend', `<p class="err center">${esc(e.message)}</p>`); return; }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 2500);
+  } catch (e) { area.innerHTML = `<p class="err center">${esc(e.message)}</p>`; }
+}
+
 const maskDeviceId = id => {
   const s = String(id || '');
   return s.length > 14 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
@@ -1094,7 +1373,7 @@ function openDeviceDialog(info) {
       <span class="dev-name">${esc(d.name || '未知设备')}${d.online ? ' · 在线' : ''}${current ? ' <span class="dev-tag">本次扫码</span>' : ''}</span>
       <span class="dev-meta">deviceId: ${esc(maskDeviceId(d.deviceId))} (${esc(String(d.deviceId).length)})${d.model && d.model !== d.name ? ' · ' + esc(d.model) : ''}</span>
     </button>`;
-  }).join('') : '<p class="muted">未获取到账号常用设备，可手动填写 deviceId，或沿用上次设备号。</p>';
+  }).join('') : '<p class="note">未获取到账号常用设备，可手动填写 deviceId，或沿用上次设备号。</p>';
   hint.textContent = `留空沿用上次设备号：${maskDeviceId(info.lastDeviceId || info.pendingDeviceId) || '首次使用自动生成'}`;
   dialog.classList.remove('hidden');
   $$('.device-option', list).forEach(b => b.onclick = () => confirmDeviceIdentity(b.dataset.dev));
@@ -1125,28 +1404,44 @@ async function cancelDeviceIdentity() {
   toast('已取消绑定');
 }
 
-async function startQrLogin() {
-  const area = $('#qrArea');
-  if (!area) return;
-  const seq = ++qrSeq;
-  area.innerHTML = '<p class="muted">正在获取二维码…</p>';
+// 手动配置设备（非扫码）
+function openManualDialog() {
+  const d = $('#manualDialog');
+  if (!d) return;
+  const s = state.auth || {};
+  $('#manualDev').value = s.manualDeviceId || '';
+  $('#manualEui').value = s.manualEui || '';
+  $('#manualMsg').textContent = '';
+  d.classList.remove('hidden');
+}
+function closeManualDialog() {
+  const d = $('#manualDialog');
+  if (d) d.classList.add('hidden');
+}
+async function saveManualIdentity() {
+  const msg = $('#manualMsg');
+  msg.textContent = '';
+  const deviceId = ($('#manualDev')?.value || '').trim();
+  const eui = ($('#manualEui')?.value || '').trim();
+  if (!deviceId && !eui) { msg.textContent = '两项均留空；如需清除手动配置请点击「清除配置」'; return; }
+  if (!deviceId || !eui) { msg.textContent = '非扫码手动配置需同时填写 deviceId 与 EUI；留空请清空两项'; return; }
   try {
-    const q = await api('/api/auth/qr-init', { method: 'POST' });
-    if (seq !== qrSeq || !$('#qrArea')) return;
-    area.innerHTML = `<div class="qr-box"><img src="${esc(q.qr)}" alt="小米登录二维码" /><p class="muted">用小米汽车 App 扫码 · ${q.timeout}s</p><a class="btn" href="${esc(q.loginUrl)}" target="_blank" rel="noopener">无法扫码？打开登录链接</a></div>`;
-    const deadline = Date.now() + q.timeout * 1000;
-    const poll = async () => {
-      if (seq !== qrSeq) return;
-      if (Date.now() > deadline) { const a = $('#qrArea'); if (a) a.innerHTML += '<p class="err">二维码已过期</p>'; return; }
-      try {
-        const r = await api('/api/auth/qr-poll', { method: 'POST' });
-        if (seq !== qrSeq) return;
-        if (r.scanned) { openDeviceDialog(r); return; }
-      } catch (e) { const a = $('#qrArea'); if (a) a.innerHTML += `<p class="err">${esc(e.message)}</p>`; return; }
-      setTimeout(poll, 3000);
-    };
-    setTimeout(poll, 2500);
-  } catch (e) { area.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+    const r = await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId, eui }) });
+    if (r.bindError) toast('配置已保存，但续期失败：' + r.bindError);
+    else toast(r.bound ? '已切换设备身份并续期' : '手动配置已保存，下次扫码生效');
+    closeManualDialog();
+    await loadViews();
+    await render();
+  } catch (e) { msg.textContent = e.message; }
+}
+async function clearManualIdentity() {
+  try {
+    await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId: '', eui: '' }) });
+    toast('已清除手动配置，沿用上次设备号');
+    closeManualDialog();
+    await loadViews();
+    await render();
+  } catch (e) { const msg = $('#manualMsg'); if (msg) msg.textContent = e.message; }
 }
 
 function backupStatus(text) {
@@ -1321,13 +1616,9 @@ async function boot() {
     catch (err) { $('#loginErr').textContent = err.message; }
   };
   $('#syncBtn').onclick = doSync;
-  $('#settingsBtn').onclick = async () => {
-    if (state.view === 'settings') return;
-    state.settingsReturn = state.view === 'footprint' ? 'trips' : state.view;
-    state.view = 'settings';
-    await render();
-  };
+  $('#settingsBtn').onclick = () => { if (state.view !== 'settings') openSettings(); };
   $('#backBtn').onclick = async () => {
+    if (state.view === 'records' || state.view === 'about') { state.view = 'settings'; await render(); return; }
     state.view = state.settingsReturn || 'dashboard';
     await render();
   };
@@ -1336,11 +1627,28 @@ async function boot() {
     state.view = b.dataset.view;
     await render();
   });
+  $('#qrRefresh').onclick = () => startQrLogin();
+  $('#qrClose').onclick = closeQrModal;
+  $('#qrDialog').onclick = e => { if (e.target === $('#qrDialog')) closeQrModal(); };
+  $('#manualSave').onclick = saveManualIdentity;
+  $('#manualClear').onclick = clearManualIdentity;
+  $('#manualClose').onclick = closeManualDialog;
+  $('#manualDialog').onclick = e => { if (e.target === $('#manualDialog')) closeManualDialog(); };
   $('#deviceSkip').onclick = () => confirmDeviceIdentity('');
   $('#deviceManual').onclick = () => confirmDeviceIdentity(($('#manualDeviceInput')?.value || '').trim());
   $('#deviceCancel').onclick = cancelDeviceIdentity;
   $('#deviceDialog').onclick = e => { if (e.target === $('#deviceDialog')) cancelDeviceIdentity(); };
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#deviceDialog').classList.contains('hidden')) cancelDeviceIdentity(); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!$('#deviceDialog').classList.contains('hidden')) cancelDeviceIdentity();
+    else if (!$('#qrDialog').classList.contains('hidden')) closeQrModal();
+    else if (!$('#manualDialog').classList.contains('hidden')) closeManualDialog();
+  });
+  try {
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (themePref() === 'system') applyTheme('system', false);
+    });
+  } catch { /* ignore */ }
   let resizeT = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeT);
@@ -1348,7 +1656,7 @@ async function boot() {
       if (state.view === 'dashboard' && state.views?.mileage && $('#mileageChart')) drawMileageChart(state.views.mileage);
     }, 140);
   });
-  applyTheme(localStorage.getItem('evv_theme') || currentTheme(), false);
+  applyTheme(themePref(), false);
   const s = await api('/api/session');
   if (s.ok) await enter(); else showLogin();
 }

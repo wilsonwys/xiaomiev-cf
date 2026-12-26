@@ -105,12 +105,24 @@ async function handleApi(request, env, url) {
         CAST(json_extract(raw_json,'$.drivingDuration') AS REAL) AS duration,
         CAST(json_extract(raw_json,'$.avgSpeed') AS REAL) AS avgSpeed,
         CAST(json_extract(raw_json,'$.maxSpeed') AS REAL) AS maxSpeed,
+        CAST(json_extract(raw_json,'$.tripEnergyConsumption') AS REAL) AS energy,
+        json_extract(raw_json,'$.drivingPerformance') AS perf,
         json_extract(raw_json,'$.tripStartLocation') AS startLoc,
         json_extract(raw_json,'$.tripEndLocation') AS endLoc
        FROM raw_records WHERE source='trip/detail'`
     ).all();
-    const rows = (r.results || []).map(x => ({ ...x, start: String(x.start || ''), end: String(x.end || '') }))
-      .filter(x => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(x.start) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(x.end));
+    const parseScores = raw => {
+      if (!raw) return [];
+      try {
+        const arr = JSON.parse(raw);
+        if (!Array.isArray(arr)) return [];
+        return arr.map(p => ({ item: String(p?.item ?? ''), score: Number(p?.score) }))
+          .filter(p => p.item && Number.isFinite(p.score));
+      } catch { return []; }
+    };
+    const rows = (r.results || []).map(x => ({
+      ...x, start: String(x.start || ''), end: String(x.end || ''), scores: parseScores(x.perf),
+    })).filter(x => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(x.start) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(x.end));
     const meta = x => ({
       tripId: x.tripId, date: x.start.slice(0, 10), start: x.start.slice(11, 16), end: x.end.slice(11, 16),
       from: x.startLoc || '', to: x.endLoc || '',
@@ -127,6 +139,15 @@ async function handleApi(request, env, url) {
     // 最高车速只统计 ≥10 km 的行程，过滤短途 GPS 瞬时跳变；无符合条件的行程时回退全量
     const byMax = rows.filter(x => Number(x.maxSpeed) > 0 && Number(x.mileage) >= 10000);
     const maxPool = byMax.length ? byMax : rows.filter(x => Number(x.maxSpeed) > 0);
+    const byEnergy = rows.filter(x => Number(x.energy) > 0);
+    // 百公里电耗 = energy(kWh) / (mileage(m)/1000) * 100；仅统计 ≥1km 的行程
+    const byEff = rows.filter(x => Number(x.energy) > 0 && Number(x.mileage) >= 1000);
+    const kwhPer100 = x => Number(x.energy) * 100000 / Number(x.mileage);
+    const scoreRow = (keyword, max = true) => {
+      const pool = rows.filter(x => x.scores.some(s => s.item.includes(keyword)));
+      return extreme(pool, x => x.scores.find(s => s.item.includes(keyword))?.score ?? 0, max);
+    };
+    const scoreValue = (x, keyword) => x.scores.find(s => s.item.includes(keyword))?.score ?? 0;
     const defs = [
       ['longest', '单次最远', extreme(byMileage, km), x => km(x), 1, 'km'],
       ['shortest', '单次最近', extreme(byMileage, km, false), x => km(x), 1, 'km'],
@@ -139,6 +160,13 @@ async function handleApi(request, env, url) {
       ['topSpeed', '最高速度', extreme(maxPool, x => Number(x.maxSpeed)), x => Number(x.maxSpeed), 0, 'km/h'],
       ['fastestAvg', '最快均速', extreme(byAvg, x => Number(x.avgSpeed)), x => Number(x.avgSpeed), 1, 'km/h'],
       ['slowestAvg', '最慢均速', extreme(byAvg, x => Number(x.avgSpeed), false), x => Number(x.avgSpeed), 1, 'km/h'],
+      ['maxEnergy', '单次能耗最高', extreme(byEnergy, x => Number(x.energy)), x => Number(x.energy), 1, 'kWh'],
+      ['minEnergy', '单次能耗最低', extreme(byEnergy, x => Number(x.energy), false), x => Number(x.energy), 1, 'kWh'],
+      ['worstEfficiency', '百公里最费', extreme(byEff, kwhPer100), x => kwhPer100(x), 1, 'kWh/100km'],
+      ['bestEfficiency', '百公里最省', extreme(byEff, kwhPer100, false), x => kwhPer100(x), 1, 'kWh/100km'],
+      ['bestSafety', '安全最高分', scoreRow('安全'), x => scoreValue(x, '安全'), 0, '分'],
+      ['bestEcoScore', '节能最高分', scoreRow('节能'), x => scoreValue(x, '节能'), 0, '分'],
+      ['bestSmart', '智能最高分', scoreRow('智能'), x => scoreValue(x, '智能'), 0, '分'],
     ];
     const out = [];
     for (const [key, label, x, valFn, digits, unit] of defs) {
@@ -447,14 +475,36 @@ async function handleApi(request, env, url) {
       if (unit === 2) return Math.round(n * 6.894757);
       return Math.round(n >= 1000 ? n / 1000 : n);
     };
+    // 定时充电时间：兼容 "22:00"、"2200"、"800" 等形态，统一显示 HH:mm
+    const clockText = v => {
+      if (v == null || v === '') return null;
+      const raw = String(v).trim();
+      const m = raw.match(/^(\d{1,2}):(\d{2})$/);
+      if (m && +m[1] <= 23 && +m[2] <= 59) return `${m[1].padStart(2, '0')}:${m[2]}`;
+      if (/^\d{1,4}$/.test(raw)) {
+        const n = Number(raw);
+        if (n <= 2359 && n % 100 <= 59) return `${String(Math.floor(n / 100)).padStart(2, '0')}:${String(n % 100).padStart(2, '0')}`;
+      }
+      return raw;
+    };
     const status = {
-      batteryLevel: numOrNull(iidVal('4.4.1')), remainingRange: numOrNull(iidVal('4.4.3')),
+      batteryLevel: numOrNull(iidVal('4.4.1')),
+      // 优先 CLTC 续航(4.4.18)，旧字段 4.4.3 作为 WLTC/兜底
+      remainingRange: numOrNull(iidVal('4.4.18')) ?? numOrNull(iidVal('4.4.3')),
+      cltcRange: numOrNull(iidVal('4.4.18')), wltcRange: numOrNull(iidVal('4.4.3')),
       totalMileage: numOrNull(iidVal('13.2.1')), speed: numOrNull(iidVal('13.3.1')),
       inTemp: numOrNull(iidVal('7.2.1')), targetTemp: numOrNull(iidVal('7.2.3')),
       gear: numOrNull(iidVal('13.6.1')),
       acOn: numOrNull(iidVal('7.1.1')), defrost: numOrNull(iidVal('7.1.4')),
+      rearDefrost: numOrNull(iidVal('12.1.2')),
       maxCool: numOrNull(iidVal('7.7.13')), maxHeat: numOrNull(iidVal('7.7.12')),
-      lock: numOrNull(iidVal('2.1.3')), trunk: numOrNull(iidVal('2.8.3')),
+      lock: numOrNull(iidVal('2.1.3')),
+      frunk: numOrNull(iidVal('2.7.1')),
+      trunk: numOrNull(iidVal('2.8.1')) ?? numOrNull(iidVal('2.8.3')),
+      chargePort: numOrNull(iidVal('8.1.1')),
+      sentry: numOrNull(iidVal('10.1.1')),
+      scheduledCharge: numOrNull(iidVal('17.1.5')),
+      scheduledStart: clockText(iidVal('17.1.6')), scheduledEnd: clockText(iidVal('17.1.7')),
       windows: {
         fl: numOrNull(iidVal('5.1.1')), fr: numOrNull(iidVal('5.2.1')),
         rl: numOrNull(iidVal('5.3.1')), rr: numOrNull(iidVal('5.4.1')),
