@@ -2,8 +2,10 @@
 
 > **米车助手-安卓版**：开发中，持续更新。数据手机本地存储，免部署更安全，稍后开源。
 >
-> 链接：<https://drive.uc.cn/s/29fd1fcfb5574>
-> 复制口令打开 UC 网盘：`~U_C59213YIFUb~`
+> - **UC 网盘**：<https://drive.uc.cn/s/c835c94cca5c4>  
+>   口令：`~U_C7cbe3YIFAj~`
+> - **百度网盘**：<https://pan.baidu.com/s/1G3rzeM7zEBjMicUlNl0njA?pwd=79ix>（提取码 `79ix`）
+> - **阿里云盘**：<https://www.alipan.com/s/k54USKM9mTT>（提取码 `459m`）
 
 个人自用的小米汽车数据台账，部署在 **Cloudflare Workers 免费档**（Static Assets + D1 + Cron），采用独立实现的前后端代码与自有视觉风格。功能设计参考了开源项目 [xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate)，详见 [参考项目](#参考项目)。
 
