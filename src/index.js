@@ -1,6 +1,9 @@
 // xiaomiev-cf · Cloudflare Worker 入口
-import { qrInit, qrPoll } from './xiaomi.js';
-import { loadAuth, saveAuth, getState, setState, rebuildVehicles } from './store.js';
+import { qrInit, qrPoll, fetchDeviceList, bindDeviceIdentity } from './xiaomi.js';
+import {
+  loadAuth, saveAuth, savePendingAuth, loadPendingAuth, clearPendingAuth,
+  getState, setState, rebuildVehicles,
+} from './store.js';
 import { syncStep } from './sync.js';
 import { signSession, verifySession, sha256Hex } from './crypto.js';
 
@@ -215,30 +218,112 @@ async function handleApi(request, env, url) {
     });
   }
 
-  // 小米扫码绑定：优先复用历史设备号，避免每次扫码换号挤掉其他端登录
+  // 小米扫码绑定：优先复用显式配置/历史设备号，避免每次扫码换号挤掉其他端登录
   if (path === '/api/auth/qr-init' && request.method === 'POST') {
-    const saved = await getState(env.DB, 'auth_device_id');
+    const [identity, saved] = await Promise.all([
+      getState(env.DB, 'login_identity'),
+      getState(env.DB, 'auth_device_id'),
+    ]);
     let prevAuth = null;
     try { prevAuth = await loadAuth(env.DB, env.AUTH_SECRET); } catch { /* 凭据不可解密时忽略 */ }
-    const deviceId = saved?.deviceId || prevAuth?.deviceId || '';
-    const q = await qrInit(deviceId);
+    const deviceId = identity?.deviceId || saved?.deviceId || prevAuth?.deviceId || '';
+    const eui = String(identity?.eui || '').trim();
+    const q = await qrInit(deviceId, eui);
     await setState(env.DB, 'auth_device_id', { deviceId: q.deviceId });
-    await setState(env.DB, 'qr_session', { lp: q.lp, deviceId: q.deviceId, timeout: q.timeout, exp: Date.now() + q.timeout * 1000 });
-    return json({ qr: q.qr, loginUrl: q.loginUrl, timeout: q.timeout });
+    await setState(env.DB, 'qr_session', { lp: q.lp, deviceId: q.deviceId, eui, timeout: q.timeout, exp: Date.now() + q.timeout * 1000 });
+    return json({ qr: q.qr, loginUrl: q.loginUrl, timeout: q.timeout, deviceId: q.deviceId });
   }
   if (path === '/api/auth/qr-poll' && request.method === 'POST') {
     const s = await getState(env.DB, 'qr_session');
     if (!s || s.exp < Date.now()) return err('二维码已过期，请刷新', 410);
-    const res = await qrPoll(s.lp, s.deviceId);
+    const res = await qrPoll(s.lp, s.deviceId, s.eui || '');
     if (!res.scanned) return json({ scanned: false });
-    await saveAuth(env.DB, env.AUTH_SECRET, res.auth);
-    await setState(env.DB, 'auth_device_id', { deviceId: res.auth.deviceId || s.deviceId });
+    // 先加密暂存待确认凭据，待用户选择设备身份后再正式保存
+    await savePendingAuth(env.DB, env.AUTH_SECRET, res.auth);
     await setState(env.DB, 'qr_session', null);
-    return json({ scanned: true, userId: res.auth.userId });
+    const [devices, identity, last] = await Promise.all([
+      fetchDeviceList(res.auth).catch(() => []),
+      getState(env.DB, 'login_identity'),
+      getState(env.DB, 'auth_device_id'),
+    ]);
+    return json({
+      scanned: true,
+      needDevice: true,
+      userId: res.auth.userId,
+      devices,
+      pendingDeviceId: res.auth.deviceId || s.deviceId || '',
+      lastDeviceId: last?.deviceId || '',
+      manualDeviceId: identity?.deviceId || '',
+    });
+  }
+  // 确认扫码后的设备身份：显式选择/手填优先；留空沿用上次设备号
+  if (path === '/api/auth/confirm-device' && request.method === 'POST') {
+    const buf = await request.json().catch(() => ({}));
+    const pending = await loadPendingAuth(env.DB, env.AUTH_SECRET);
+    if (!pending) return err('登录会话已过期，请重新扫码', 410);
+    const explicitId = String(buf.deviceId || '').trim();
+    const [identity, last] = await Promise.all([
+      getState(env.DB, 'login_identity'),
+      getState(env.DB, 'auth_device_id'),
+    ]);
+    let prevAuth = null;
+    try { prevAuth = await loadAuth(env.DB, env.AUTH_SECRET); } catch { /* ignore */ }
+    const targetId = explicitId || last?.deviceId || identity?.deviceId || prevAuth?.deviceId || pending.deviceId || '';
+    const targetEui = String(identity?.eui || pending.eui || '').trim();
+    const finalAuth = await bindDeviceIdentity({ ...pending, eui: targetEui }, targetId);
+    if (explicitId) await setState(env.DB, 'login_identity', { deviceId: explicitId, eui: targetEui });
+    await saveAuth(env.DB, env.AUTH_SECRET, finalAuth);
+    await setState(env.DB, 'auth_device_id', { deviceId: finalAuth.deviceId || targetId });
+    await clearPendingAuth(env.DB);
+    return json({ ok: true, deviceId: finalAuth.deviceId || targetId, userId: finalAuth.userId || '' });
+  }
+  if (path === '/api/auth/cancel' && request.method === 'POST') {
+    await clearPendingAuth(env.DB);
+    await setState(env.DB, 'qr_session', null);
+    return json({ ok: true });
+  }
+  // 非扫码手动配置设备身份：deviceId 与 EUI 必须同时填写；两项都留空则清除配置（保留上次设备号）
+  if (path === '/api/auth/manual-identity' && request.method === 'POST') {
+    const buf = await request.json().catch(() => ({}));
+    const id = String(buf.deviceId || '').trim();
+    const eui = String(buf.eui || '').trim();
+    if (!id && !eui) {
+      await setState(env.DB, 'login_identity', null);
+      return json({ ok: true, cleared: true });
+    }
+    if (!id || !eui) return err('非扫码手动配置需同时填写 deviceId 与 EUI；留空请清空两项', 400);
+    await setState(env.DB, 'login_identity', { deviceId: id, eui });
+    let current = null;
+    try { current = await loadAuth(env.DB, env.AUTH_SECRET); } catch { /* ignore */ }
+    if (current?.passToken) {
+      try {
+        const switched = await bindDeviceIdentity({ ...current, eui }, id);
+        await saveAuth(env.DB, env.AUTH_SECRET, switched);
+        await setState(env.DB, 'auth_device_id', { deviceId: switched.deviceId || id });
+        return json({ ok: true, saved: true, bound: true, deviceId: switched.deviceId || id });
+      } catch (e) {
+        return json({ ok: true, saved: true, bound: false, bindError: String(e.message || e) });
+      }
+    }
+    return json({ ok: true, saved: true, bound: false });
   }
   if (path === '/api/auth/status') {
     const a = await loadAuth(env.DB, env.AUTH_SECRET);
-    return json({ bound: !!a, userId: a?.userId || null, cursor: await getState(env.DB, 'sync_cursor') });
+    const [identity, last] = await Promise.all([
+      getState(env.DB, 'login_identity'),
+      getState(env.DB, 'auth_device_id'),
+    ]);
+    return json({
+      bound: !!a,
+      userId: a?.userId || null,
+      cursor: await getState(env.DB, 'sync_cursor'),
+      deviceId: a?.deviceId || identity?.deviceId || last?.deviceId || '',
+      lastDeviceId: last?.deviceId || a?.deviceId || '',
+      manualDeviceId: identity?.deviceId || '',
+      manualEui: identity?.eui || '',
+      hasEui: !!(a?.eui || identity?.eui),
+      apiProfile: a?.apiProfile || 'web',
+    });
   }
 
   // 同步（手动触发，分步推进，控制单次 CPU 与子请求）

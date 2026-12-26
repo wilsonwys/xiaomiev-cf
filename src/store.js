@@ -135,6 +135,22 @@ export async function saveAuth(db, secret, auth) {
   ).bind(cipher, now()).run();
 }
 
+// 扫码成功但尚未确认设备身份时的临时凭据（加密保存，10 分钟后过期）
+export async function savePendingAuth(db, secret, auth) {
+  const cipher = await encryptJson(auth, secret);
+  await setState(db, 'pending_auth', { cipher, exp: Date.now() + 10 * 60 * 1000 });
+}
+
+export async function loadPendingAuth(db, secret) {
+  const s = await getState(db, 'pending_auth');
+  if (!s?.cipher || !s.exp || s.exp < Date.now()) return null;
+  try { return await decryptJson(s.cipher, secret); } catch { return null; }
+}
+
+export async function clearPendingAuth(db) {
+  await setState(db, 'pending_auth', null);
+}
+
 // 从已入库的车辆列表原始记录重建 vehicles 快照（导入备份后调用）
 export async function rebuildVehicles(db) {
   const rows = await db.prepare("SELECT raw_json FROM raw_records WHERE source='getUserCarListV3' ORDER BY id").all();

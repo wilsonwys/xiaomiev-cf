@@ -26,35 +26,65 @@
   <!-- 主应用 -->
   <div id="appView" class="shell hidden">
     <header class="topbar">
-      <div class="menu-wrap">
-        <button id="menuBtn" class="brand-mark menu-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-label="打开菜单" title="xiaomiev-cf · 菜单">MI</button>
-        <div id="appMenu" class="menu-pop hidden" role="menu">
-          <div class="menu-head">
-            <b>xiaomiev-cf</b>
-            <span id="menuVehicle" class="menu-sub">未绑定车辆</span>
-          </div>
-          <button type="button" class="menu-item" id="menuTheme" role="menuitem"><span>主题</span><em id="menuThemeLabel">深色</em></button>
-          <button type="button" class="menu-item" id="menuSync" role="menuitem"><span>同步</span><em id="menuSyncLabel">立即同步</em></button>
-          <button type="button" class="menu-item" id="menuSettings" role="menuitem"><span>设置</span><em>地图 · 账号</em></button>
-          <button type="button" class="menu-item" id="menuLogout" role="menuitem"><span>退出</span><em>退出登录</em></button>
-        </div>
+      <button id="backBtn" class="icon-btn hidden" type="button" aria-label="返回" title="返回">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <div class="top-title">
+        <h1 id="viewTitle">总览</h1>
+        <p id="viewSubtitle" class="top-sub">准备同步…</p>
       </div>
-      <nav id="nav">
-        <button data-view="dashboard" class="active">总览</button>
-        <button data-view="trips">行程</button>
-        <button data-view="footprint">足迹</button>
-        <button data-view="charging">充电</button>
-        <button data-view="efficiency">能效</button>
-        <button data-view="status">车况</button>
-      </nav>
-      <div class="top-meta">
-        <span id="vehicleBadge" class="badge">未绑定车辆</span>
-        <span id="syncMeta" class="sync-meta"></span>
+      <div class="top-actions">
+        <button id="syncBtn" class="icon-btn" type="button" aria-label="立即同步" title="立即同步">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-15.5 6.3"/><path d="M3 12a9 9 0 0 1 15.5-6.3"/><path d="M21 3v6h-6"/><path d="M3 21v-6h6"/></svg>
+        </button>
+        <button id="settingsBtn" class="icon-btn" type="button" aria-label="设置" title="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
       </div>
     </header>
     <div class="main">
-      <div class="content-head"><h2 id="viewTitle">总览</h2></div>
       <div id="content" class="content"></div>
+    </div>
+    <nav id="bottomNav" class="bottom-nav" aria-label="主导航">
+      <button type="button" data-view="dashboard" class="active">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+        <span>总览</span>
+      </button>
+      <button type="button" data-view="status">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.34 19a10 10 0 1 1 17.32 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.2" fill="currentColor"/></svg></span>
+        <span>车况</span>
+      </button>
+      <button type="button" data-view="trips">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17h14l-1.2-5.2a2 2 0 0 0-2-1.5H8.2a2 2 0 0 0-2 1.5L5 17z"/><path d="M3 17v2h3v-2"/><path d="M18 17v2h3v-2"/><circle cx="7.5" cy="17" r="1.5" fill="currentColor" stroke="none"/><circle cx="16.5" cy="17" r="1.5" fill="currentColor" stroke="none"/><path d="M9 10.3V8h6v2.3"/></svg></span>
+        <span>行程</span>
+      </button>
+      <button type="button" data-view="efficiency">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 6-8"/><path d="M3 21h18"/><circle cx="8" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="15" r="1.6" fill="currentColor" stroke="none"/><circle cx="18" cy="7" r="1.6" fill="currentColor" stroke="none"/></svg></span>
+        <span>统计</span>
+      </button>
+      <button type="button" data-view="charging">
+        <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4.5 13.5H11l-1 8.5L19.5 10H13l0-8z"/></svg></span>
+        <span>充电</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 扫码后选择设备身份 -->
+  <div id="deviceDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="deviceDialogTitle">
+    <div class="modal-card">
+      <h3 id="deviceDialogTitle">选择登录设备身份</h3>
+      <p class="note">请选择当前登录小米汽车 App 的那台手机，以同一设备身份绑定，避免互相挤下线。若列表未带出，可手动填写抓包得到的 deviceId；留空则沿用上次设备号。</p>
+      <div id="deviceList" class="device-list"></div>
+      <label class="field-label">或手动填写 deviceId
+        <input id="manualDeviceInput" type="text" placeholder="an_... 或抓包获取的设备号" autocomplete="off" />
+      </label>
+      <p id="deviceHint" class="note"></p>
+      <p id="deviceErr" class="err"></p>
+      <div class="modal-actions">
+        <button id="deviceSkip" class="btn" type="button">沿用上次设备</button>
+        <button id="deviceManual" class="btn primary" type="button">用此 ID 绑定</button>
+      </div>
+      <button id="deviceCancel" class="btn ghost modal-cancel" type="button">取消绑定</button>
     </div>
   </div>
 

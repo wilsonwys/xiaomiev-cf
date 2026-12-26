@@ -9,15 +9,17 @@
 
 | 步骤 | 接口 | 说明 |
 |---|---|---|
-| 二维码 | `GET https://account.xiaomi.com/longPolling/loginUrl` | 参数 `_qrsize=480`、`qs=?sid=iccc_app_api&_json=true`、`callback=https://mobile.iccc.xiaomiev.com/mobile/sts`、`sid=iccc_app_api`、`_locale=zh_CN`、`_dc=<ms>`；Cookie `deviceId=<uuid>`；返回 `lp` / `loginUrl` / `qr` / `timeout` |
+| 二维码 | `GET https://account.xiaomi.com/longPolling/loginUrl` | 参数 `_qrsize=480`、`qs=?sid=iccc_app_api&_json=true`、`callback=https://mobile.iccc.xiaomiev.com/mobile/sts`、`sid=iccc_app_api`、`_locale=zh_CN`、`_dc=<ms>`；Cookie `deviceId=<uuid>`；手动配置了 `EUI` 时附加同名请求头；返回 `lp` / `loginUrl` / `qr` / `timeout` |
 | 长轮询 | `GET <lp>` | 返回 `location`；再请求 location 取 `Set-Cookie` 中的 `iccc_app_api_serviceToken`、`cUserId` 等 |
-| 续期 | `GET https://account.xiaomi.com/pass/serviceLogin` | `_json=true&appName=com.mi.car.mobile&sid=iccc_app_api&_locale=zh_CN`，Cookie `passToken=...;userId=...;deviceId=...` |
-| 设备列表 | `POST https://account.xiaomi.com/v3/device/user/list` | `userId/page=1/pageSize=20/_locale=zh_CN`；扫码后选择登录设备 |
+| 续期 | `GET https://account.xiaomi.com/pass/serviceLogin` | `_json=true&appName=com.mi.car.mobile&sid=iccc_app_api&_locale=zh_CN`，Cookie `passToken=...;userId=...;deviceId=...`，手动配置了 `EUI` 时同样附加 |
+| 设备列表 | `GET https://account.xiaomi.com/v3/device/user/list` | 参数 `userId/page=1/pageSize=50/_locale=zh_CN`，Cookie `passToken=...;userId=...;deviceId=...`；扫码成功拿到 `passToken` 后调用，列出账号常用设备供选择登录设备身份 |
 
 **关键坑**：
 - 扫码后若未完成设备确认，`passToken` 刷新得到的 `serviceToken` 仍可调用业务接口，但必须把 `cUserId` 设为账号绑定后的 `xiaomiUserId`（长 ID），而不是 `passToken` 里的短数字 `uid`，否则全部业务接口返回 HTTP 401。
 - 其他端再次扫码登录会顶掉 `passToken`；此时续期会失败，但现有 `serviceToken` 仍可能有效。同步引擎在续期失败时保留现有凭据继续尝试业务接口，只有接口明确返回 401 才提示重新扫码。
-- 扫码初始化优先复用已保存的设备号（`sync_state.auth_device_id`），避免每次扫码换号；长轮询与回调跳转逐跳累计 `Set-Cookie`，并保存 `cUserIdAlt` 备用候选（最终回调 Cookie 优先，其次长轮询响应 / 响应体 / 跳转链）。
+- 扫码初始化优先复用设备号，优先级为 `sync_state.login_identity.deviceId`（显式配置）> `sync_state.auth_device_id.deviceId`（上次实际使用）> 旧凭据 `deviceId`，全空才生成 `an_<uuid>` 并立即记入 `auth_device_id`，避免每次扫码换号；`login_identity.eui` 非空时作为 `EUI` 请求头随 Passport 请求发送。长轮询与回调跳转逐跳累计 `Set-Cookie`，并保存 `cUserIdAlt` 备用候选（最终回调 Cookie 优先，其次长轮询响应 / 响应体 / 跳转链）。
+- 扫码成功后的设备身份确认：`qr-poll` 将凭据加密暂存 `sync_state.pending_auth`（10 分钟过期），同时调用设备列表返回常用设备（含在线状态）；用户在弹窗中点选手机、手动填写 `deviceId` 或选择「沿用上次设备」后调用 `confirm-device`。显式选择/手填会写入 `login_identity` 供后续扫码复用；留空则按「上次实际使用 > 显式配置 > 旧凭据 > 本次扫码设备号」选中目标设备号。`bindDeviceIdentity` 把 `deviceId`/`mobileId` 统一为目标设备号，并在设备号变化时以目标设备号调用 `serviceLogin`（不带 `clientSign`）换取同设备身份的 `serviceToken`，确保登录、续期与业务会话使用同一个设备身份（与 Android 版米车助手一致）。
+- 非扫码手动配置 `POST /api/auth/manual-identity`：`deviceId` 与 `EUI` 必须同时填写；两项都留空则清除 `login_identity` 显式配置（保留 `auth_device_id` 上次设备号）。已绑定且存在 `passToken` 时会立即以该设备身份重新续期并保存凭据。
 - 续期时网页配置不带 `clientSign`，Android App 配置带 `clientSign = Base64(SHA1("nonce=<nonce>&<ssecurity>"))`；两套业务请求头必须各自内部一致（网页：iOS Runner UA + 仅 `serviceToken/cUserId`；Android：`okhttp/3.14.9` + Android 设备头 + `mobileId/ph/slh/ssecurity` Cookie，并先 `loginDevice` 注册本会话独立设备）。
 - 401 恢复阶梯：先用另一套请求配置重试当前凭据 → 分别按 Android（带 `clientSign`）/ 网页配置静默续期 → 逐个尝试备用 `cUserId`（两套配置各一次），成功即保存新凭据并继续同步，全部失败才提示重新扫码。
 

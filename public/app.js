@@ -79,11 +79,11 @@ const STAGES = {
 };
 const stageLabel = p => STAGES[p] || p || '未开始';
 const mm = 'YYYY-MM';
-let state = { view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false,
+let state = { view: 'dashboard', views: null, records: [], source: '', cursor: null, bound: false, syncing: false,
   config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, amapKeyConfigured: false }, geo: null,
   map: null, selectedTripId: '', tripFilter: 'all', tripDate: { y: 'all', m: 'all', d: 'all' },
   fpFilter: { y: 'all', m: 'all', d: 'all' }, fpSelectedDays: null,
-  trackCache: new Map(), extremes: null, backupMsg: '' };
+  trackCache: new Map(), extremes: null, backupMsg: '', settingsReturn: 'dashboard' };
 let renderSeq = 0;
 const okCoord = v => v != null && v !== '' && String(v) !== 'null' && Number.isFinite(Number(v));
 
@@ -110,19 +110,11 @@ function applyTheme(theme, persist = true) {
   document.documentElement.dataset.theme = theme;
   if (persist) localStorage.setItem('evv_theme', theme);
   if (state.map && state.map.setTheme) state.map.setTheme(theme);
-  const lbl = $('#menuThemeLabel');
-  if (lbl) lbl.textContent = theme === 'dark' ? '深色' : '浅色';
-  const btn = $('#menuBtn');
-  if (btn) btn.title = `xiaomiev-cf · 菜单（当前${theme === 'dark' ? '深色' : '浅色'}主题）`;
-}
-function setMenu(open) {
-  const menu = $('#appMenu'), btn = $('#menuBtn');
-  if (!menu || !btn) return;
-  menu.classList.toggle('hidden', !open);
-  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
-const TITLES = { dashboard: '总览', trips: '行程', charging: '充电', footprint: '足迹', efficiency: '能效', status: '车况', settings: '设置' };
+const TITLES = { dashboard: '总览', trips: '行程与足迹', charging: '充电', footprint: '行程与足迹', efficiency: '统计', status: '车况', settings: '设置' };
+const tripSeg = active => `<div class="seg" role="tablist" aria-label="行程与足迹"><button type="button" role="tab" data-seg="trips" class="${active === 'trips' ? 'active' : ''}">行程</button><button type="button" role="tab" data-seg="footprint" class="${active === 'footprint' ? 'active' : ''}">足迹</button></div>`;
+const bindTripSeg = root => $$('[data-seg]', root).forEach(b => b.onclick = () => { if (state.view !== b.dataset.seg) { state.view = b.dataset.seg; render(); } });
 const kpi = (label, value, sub = '', unit = '') => `<div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}${unit && value !== '—' ? `<small>${esc(unit)}</small>` : ''}</div><div class="sub">${esc(sub)}</div></div>`;
 const infoGrid = items => `<div class="info-grid">${items.map(([k, v]) => `<div class="info-card"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}</div>`;
 const infoCard = (label, value, { unit = '', stat = false, tone = '' } = {}) => `<div class="info-card${stat ? ' stat' : ''}${tone ? ' tone-' + tone : ''}"><span>${esc(label)}</span><b>${esc(value == null || value === '' ? '—' : value)}${unit && value != null && value !== '' ? `<small>${esc(unit)}</small>` : ''}</b></div>`;
@@ -225,18 +217,15 @@ function drawMileageChart(data) {
 async function loadViews() {
   const [views, s, cfg] = await Promise.all([api('/api/views'), api('/api/auth/status'), api('/api/config')]);
   state.views = views; state.cursor = s.cursor; state.bound = s.bound; state.config = cfg; state.extremes = null;
-  const v = views.vehicle;
-  const vehicleText = v ? `${v.carName || v.carModel || '已绑定车辆'}` : '未绑定车辆';
-  $('#vehicleBadge').textContent = vehicleText;
-  const menuVehicle = $('#menuVehicle');
-  if (menuVehicle) menuVehicle.textContent = vehicleText;
-  const lastSync = fmtSync(s.cursor?.lastOk || s.cursor?.lastRun);
-  const meta = $('#syncMeta');
-  if (meta) meta.textContent = lastSync === '—' ? '' : `最后同步 ${lastSync.slice(5)}`;
-  const menuSyncLabel = $('#menuSyncLabel');
-  if (menuSyncLabel) menuSyncLabel.textContent = lastSync === '—' ? '立即同步' : lastSync.slice(5, 16);
-  const menuSync = $('#menuSync');
-  if (menuSync) menuSync.title = lastSync === '—' ? '立即同步' : `立即同步（最后同步：${lastSync}）`;
+  updateTopSubtitle();
+}
+function updateTopSubtitle() {
+  const el = $('#viewSubtitle');
+  if (!el) return;
+  if (state.syncing) { el.textContent = '同步中…'; return; }
+  if (!state.bound) { el.textContent = '未登录，仅查看本地数据'; return; }
+  const lastSync = fmtSync(state.cursor?.lastOk || state.cursor?.lastRun);
+  el.textContent = lastSync === '—' ? '尚未同步' : `最后同步 ${lastSync.slice(5)}`;
 }
 
 async function loadGeo() {
@@ -294,9 +283,16 @@ async function render() {
   const v = state.view;
   const V = state.views || {};
   $('#viewTitle').textContent = TITLES[v] || v;
-  $$('#nav button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
-  const menuSettings = $('#menuSettings');
-  if (menuSettings) menuSettings.classList.toggle('active', v === 'settings');
+  const activeTab = v === 'footprint' ? 'trips' : v;
+  $$('#bottomNav button').forEach(b => b.classList.toggle('active', b.dataset.view === activeTab));
+  const isSettings = v === 'settings';
+  const backBtn = $('#backBtn');
+  if (backBtn) backBtn.classList.toggle('hidden', !isSettings);
+  const nav = $('#bottomNav');
+  if (nav) nav.classList.toggle('hidden', isSettings);
+  const setBtn = $('#settingsBtn');
+  if (setBtn) setBtn.classList.toggle('active', isSettings);
+  updateTopSubtitle();
   const c = $('#content');
   const st = V.status || {};
   const sum = V.summary || {};
@@ -368,6 +364,7 @@ async function render() {
     const tf = state.tripDate || (state.tripDate = { y: 'all', m: 'all', d: 'all' });
     const allDays = [...new Set(details.map(d => dayKeyOf(d.tripStartTime)).filter(Boolean))].sort().reverse();
     c.innerHTML = `
+      ${tripSeg('trips')}
       <div class="kpis" id="tripKpis"></div>
       <div class="card" id="tripFilterCard">
         <h3>筛选行程</h3>
@@ -384,6 +381,7 @@ async function render() {
         <div class="card" id="tripDetailCard"><h3>选中行程详情</h3><p class="muted">加载中…</p></div>
       </div>
       <div id="tripTableWrap"></div>`;
+    bindTripSeg(c);
     const yearsOf = () => [...new Set(allDays.map(x => x.slice(0, 4)))].sort().reverse();
     const monthsOf = y => [...new Set(allDays.filter(x => y === 'all' || x.startsWith(y)).map(x => x.slice(5, 7)))].sort();
     const normalizeDate = () => {
@@ -628,6 +626,7 @@ async function render() {
     const selectedDetails = filteredDays.filter(x => state.fpSelectedDays.has(x)).flatMap(x => dayMap.get(x).trips);
 
     c.innerHTML = `
+      ${tripSeg('footprint')}
       <div class="card"><h3>行程统计</h3>
         <div class="fp-stats" id="fpStats"></div>
       </div>
@@ -651,6 +650,7 @@ async function render() {
         </div>
         <div class="card"><h3>常去地点</h3><div class="scroll-list" id="fpPlaces"></div></div>
       </div>`;
+    bindTripSeg(c);
 
     const calcStats = list => {
       const km = list.reduce((s, d) => s + Number(d.drivingMileage || 0) / 1000, 0);
@@ -886,10 +886,22 @@ async function render() {
           <div class="info-grid">
             ${infoCard('绑定状态', s.bound ? '已绑定' : '未绑定', { tone: s.bound ? 'ok' : 'warn' })}
             ${infoCard('账号 userId', s.bound ? s.userId : '—')}
+            ${infoCard('当前设备号', (s.deviceId || '').length > 14 ? s.deviceId.slice(0, 10) + '…' + s.deviceId.slice(-6) : (s.deviceId || '—'))}
+            ${infoCard('请求配置', s.apiProfile === 'android' ? 'Android App' : '网页版最小')}
           </div>
           <p class="muted">${s.bound ? '凭据加密存储于 D1，不进 git；其他端重新扫码可能顶替登录态，失效时在此重新绑定。' : '尚未绑定。使用小米手机上的小米汽车 App 扫码，凭据加密存储，不进 git。'}</p>
-          <div class="toolbar"><button id="qrBtn" class="btn primary">生成登录二维码</button></div>
+          <div class="toolbar"><button id="qrBtn" class="btn primary">生成登录二维码</button><button id="logoutBtn" class="btn ghost">退出登录</button></div>
           <div id="qrArea"></div>
+          <div class="identity-box">
+            <h4>登录设备身份（非扫码手动配置）</h4>
+            <p class="note">扫码成功后会列出账号常用设备，可选用当前登录小米汽车 App 的那台手机；其下两项用于非扫码方式（如抓包 serviceLoginTicketAuth）：需同时填写 deviceId 与 EUI。两项都留空并保存可清除手动配置，沿用上次设备号。</p>
+            <div class="identity-grid">
+              <label>deviceId<input id="manualDev" type="text" value="${esc(s.manualDeviceId || '')}" placeholder="an_... 或抓包获取的设备号" autocomplete="off" /></label>
+              <label>EUI<input id="manualEui" type="text" value="${esc(s.manualEui || '')}" placeholder="请求头中的 EUI" autocomplete="off" /></label>
+            </div>
+            <div class="toolbar"><button id="manualSave" class="btn">保存并应用</button><button id="manualClear" class="btn ghost">清除手动配置</button></div>
+            <p id="manualMsg" class="note"></p>
+          </div>
         </div>
         <div class="card"><h3>同步状态</h3>
           <div class="info-grid">
@@ -921,6 +933,7 @@ async function render() {
       <div class="grid2 settings-grid">
       <div class="card"><h3>地图与展示设置</h3>
         <div class="kv">
+          <div><span>界面主题</span><button id="themeToggle" class="btn">${currentTheme() === 'dark' ? '深色（点击切换浅色）' : '浅色（点击切换深色）'}</button></div>
           <div><span>显示地图</span><button id="mapToggle" class="btn ${state.config.mapEnabled ? 'primary' : ''}">${state.config.mapEnabled ? '已开启（点击关闭）' : '已关闭（点击开启）'}</button></div>
           <div><span>行程轨迹回放</span><button id="replayToggle" class="btn ${state.config.replayEnabled ? 'primary' : ''}">${state.config.replayEnabled ? '已开启（点击关闭）' : '已关闭（点击开启）'}</button></div>
           <div><span>地图服务</span><b>${state.config.amapKeyConfigured ? '高德 Key 已配置（可选 JS API）' : '免 Key 高德瓦片'}</b></div>
@@ -946,6 +959,43 @@ async function render() {
         <p id="pwdMsg" class="err"></p>
       </div>
       </div>`;
+    $('#themeToggle').onclick = async () => {
+      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+      await render();
+    };
+    $('#logoutBtn').onclick = async () => {
+      try { await api('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
+      showLogin();
+    };
+    $('#manualSave').onclick = async () => {
+      const msg = $('#manualMsg');
+      if (msg) msg.textContent = '';
+      const deviceId = ($('#manualDev')?.value || '').trim();
+      const eui = ($('#manualEui')?.value || '').trim();
+      if (!deviceId && !eui) {
+        if (msg) msg.textContent = '两项均留空；如需清除手动配置请点击「清除手动配置」';
+        return;
+      }
+      if (!deviceId || !eui) {
+        if (msg) msg.textContent = '非扫码手动配置需同时填写 deviceId 与 EUI；留空请清空两项';
+        return;
+      }
+      try {
+        const r = await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId, eui }) });
+        if (r.bindError) toast('配置已保存，但续期失败：' + r.bindError);
+        else toast(r.bound ? '已切换设备身份并续期' : '手动配置已保存，下次扫码生效');
+        await loadViews();
+        await render();
+      } catch (e) { if (msg) msg.textContent = e.message; }
+    };
+    $('#manualClear').onclick = async () => {
+      try {
+        await api('/api/auth/manual-identity', { method: 'POST', body: JSON.stringify({ deviceId: '', eui: '' }) });
+        toast('已清除手动配置，沿用上次设备号');
+        await loadViews();
+        await render();
+      } catch (e) { const msg = $('#manualMsg'); if (msg) msg.textContent = e.message; }
+    };
     $('#mapToggle').onclick = async () => {
       try {
         const r = await api('/api/settings', { method: 'POST', body: JSON.stringify({ mapEnabled: !state.config.mapEnabled }) });
@@ -1018,22 +1068,84 @@ async function loadRecords(source = '') {
   state.records = d.rows || []; state.source = source;
 }
 
+let qrSeq = 0;
+const maskDeviceId = id => {
+  const s = String(id || '');
+  return s.length > 14 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
+};
+function closeDeviceDialog() {
+  const d = $('#deviceDialog');
+  if (d) d.classList.add('hidden');
+}
+function openDeviceDialog(info) {
+  const dialog = $('#deviceDialog');
+  const list = $('#deviceList');
+  const hint = $('#deviceHint');
+  const err = $('#deviceErr');
+  const manual = $('#manualDeviceInput');
+  if (!dialog || !list) return;
+  err.textContent = '';
+  manual.value = info.manualDeviceId || '';
+  dialog.dataset.pending = info.pendingDeviceId || '';
+  const devices = Array.isArray(info.devices) ? info.devices : [];
+  list.innerHTML = devices.length ? devices.map(d => {
+    const current = d.deviceId === info.pendingDeviceId;
+    return `<button type="button" class="device-option${current ? ' current' : ''}" data-dev="${esc(d.deviceId)}">
+      <span class="dev-name">${esc(d.name || '未知设备')}${d.online ? ' · 在线' : ''}${current ? ' <span class="dev-tag">本次扫码</span>' : ''}</span>
+      <span class="dev-meta">deviceId: ${esc(maskDeviceId(d.deviceId))} (${esc(String(d.deviceId).length)})${d.model && d.model !== d.name ? ' · ' + esc(d.model) : ''}</span>
+    </button>`;
+  }).join('') : '<p class="muted">未获取到账号常用设备，可手动填写 deviceId，或沿用上次设备号。</p>';
+  hint.textContent = `留空沿用上次设备号：${maskDeviceId(info.lastDeviceId || info.pendingDeviceId) || '首次使用自动生成'}`;
+  dialog.classList.remove('hidden');
+  $$('.device-option', list).forEach(b => b.onclick = () => confirmDeviceIdentity(b.dataset.dev));
+}
+async function confirmDeviceIdentity(deviceId) {
+  const dialog = $('#deviceDialog');
+  const err = $('#deviceErr');
+  if (!dialog) return;
+  if (err) err.textContent = '';
+  const btns = $$('button', dialog);
+  btns.forEach(b => b.disabled = true);
+  try {
+    await api('/api/auth/confirm-device', { method: 'POST', body: JSON.stringify({ deviceId: deviceId || '' }) });
+    closeDeviceDialog();
+    toast(deviceId ? '已按所选设备绑定，开始同步' : '已沿用上次设备绑定，开始同步');
+    await loadViews();
+    await render();
+    doSync();
+  } catch (e) {
+    if (err) err.textContent = e.message;
+  } finally {
+    btns.forEach(b => b.disabled = false);
+  }
+}
+async function cancelDeviceIdentity() {
+  try { await api('/api/auth/cancel', { method: 'POST' }); } catch { /* ignore */ }
+  closeDeviceDialog();
+  toast('已取消绑定');
+}
+
 async function startQrLogin() {
   const area = $('#qrArea');
+  if (!area) return;
+  const seq = ++qrSeq;
   area.innerHTML = '<p class="muted">正在获取二维码…</p>';
   try {
     const q = await api('/api/auth/qr-init', { method: 'POST' });
-    area.innerHTML = `<div class="qr-box"><img src="${esc(q.qr)}" alt="小米登录二维码" /><p class="muted">用小米汽车 App 扫码 · ${q.timeout}s</p><a class="btn" href="${esc(q.loginUrl)}" target="_blank">无法扫码？打开登录链接</a></div>`;
+    if (seq !== qrSeq || !$('#qrArea')) return;
+    area.innerHTML = `<div class="qr-box"><img src="${esc(q.qr)}" alt="小米登录二维码" /><p class="muted">用小米汽车 App 扫码 · ${q.timeout}s</p><a class="btn" href="${esc(q.loginUrl)}" target="_blank" rel="noopener">无法扫码？打开登录链接</a></div>`;
     const deadline = Date.now() + q.timeout * 1000;
     const poll = async () => {
-      if (Date.now() > deadline) { area.innerHTML += '<p class="err">二维码已过期</p>'; return; }
+      if (seq !== qrSeq) return;
+      if (Date.now() > deadline) { const a = $('#qrArea'); if (a) a.innerHTML += '<p class="err">二维码已过期</p>'; return; }
       try {
         const r = await api('/api/auth/qr-poll', { method: 'POST' });
-        if (r.scanned) { toast('绑定成功'); await loadViews(); await render(); return; }
-      } catch (e) { area.innerHTML += `<p class="err">${esc(e.message)}</p>`; return; }
+        if (seq !== qrSeq) return;
+        if (r.scanned) { openDeviceDialog(r); return; }
+      } catch (e) { const a = $('#qrArea'); if (a) a.innerHTML += `<p class="err">${esc(e.message)}</p>`; return; }
       setTimeout(poll, 3000);
     };
-    setTimeout(poll, 3000);
+    setTimeout(poll, 2500);
   } catch (e) { area.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
@@ -1179,6 +1291,28 @@ async function importBackupFile(file) {
   }
 }
 
+async function doSync() {
+  const btn = $('#syncBtn');
+  if (!btn || state.syncing) return;
+  state.syncing = true;
+  btn.disabled = true;
+  btn.classList.add('spinning');
+  updateTopSubtitle();
+  try {
+    await api('/api/sync', { method: 'POST' });
+    toast('已推进一批同步');
+    await loadViews();
+    await render();
+  } catch (e) {
+    toast('同步失败：' + e.message);
+  } finally {
+    state.syncing = false;
+    btn.disabled = false;
+    btn.classList.remove('spinning');
+    updateTopSubtitle();
+  }
+}
+
 async function boot() {
   $('#loginForm').onsubmit = async e => {
     e.preventDefault();
@@ -1186,27 +1320,27 @@ async function boot() {
     try { await api('/api/login', { method: 'POST', body: JSON.stringify({ username: $('#user').value.trim(), password: $('#pwd').value }) }); await enter(); }
     catch (err) { $('#loginErr').textContent = err.message; }
   };
-  $('#menuBtn').onclick = e => { e.stopPropagation(); setMenu($('#appMenu').classList.contains('hidden')); };
-  document.addEventListener('click', e => { if (!e.target.closest || !e.target.closest('.menu-wrap')) setMenu(false); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
-  $('#menuTheme').onclick = () => {
-    applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
-    setMenu(false);
+  $('#syncBtn').onclick = doSync;
+  $('#settingsBtn').onclick = async () => {
+    if (state.view === 'settings') return;
+    state.settingsReturn = state.view === 'footprint' ? 'trips' : state.view;
+    state.view = 'settings';
+    await render();
   };
-  $('#menuSettings').onclick = async () => { setMenu(false); state.view = 'settings'; await render(); };
-  $('#menuLogout').onclick = async () => { setMenu(false); await api('/api/logout', { method: 'POST' }); showLogin(); };
-  const doSync = async () => {
-    const item = $('#menuSync'), label = $('#menuSyncLabel');
-    if (item.disabled) return;
-    item.disabled = true;
-    const old = label.textContent;
-    label.textContent = '同步中…';
-    try { await api('/api/sync', { method: 'POST' }); toast('已推进一批同步'); await loadViews(); await render(); }
-    catch (e) { toast('同步失败：' + e.message); label.textContent = old; }
-    finally { item.disabled = false; }
+  $('#backBtn').onclick = async () => {
+    state.view = state.settingsReturn || 'dashboard';
+    await render();
   };
-  $('#menuSync').onclick = async () => { setMenu(false); await doSync(); };
-  $$('#nav button').forEach(b => b.onclick = async () => { state.view = b.dataset.view; await render(); });
+  $$('#bottomNav button').forEach(b => b.onclick = async () => {
+    if (state.view === b.dataset.view) return;
+    state.view = b.dataset.view;
+    await render();
+  });
+  $('#deviceSkip').onclick = () => confirmDeviceIdentity('');
+  $('#deviceManual').onclick = () => confirmDeviceIdentity(($('#manualDeviceInput')?.value || '').trim());
+  $('#deviceCancel').onclick = cancelDeviceIdentity;
+  $('#deviceDialog').onclick = e => { if (e.target === $('#deviceDialog')) cancelDeviceIdentity(); };
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#deviceDialog').classList.contains('hidden')) cancelDeviceIdentity(); });
   let resizeT = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeT);

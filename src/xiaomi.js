@@ -96,17 +96,19 @@ async function follow(url, headers = {}, initialCookies = {}, timeoutMs = 0) {
   throw new Error('登录跳转过多次');
 }
 
-export function passportHeaders(deviceId) {
-  return {
+export function passportHeaders(deviceId, eui = '') {
+  const h = {
     'User-Agent': UA_PASSPORT,
     'Content-Type': 'application/x-www-form-urlencoded',
     'Accept': '*/*',
     'Cookie': `deviceId=${deviceId}`,
   };
+  if (String(eui || '').trim()) h.EUI = String(eui).trim();
+  return h;
 }
 
 // 1) 生成扫码登录二维码；传入历史 deviceId 时复用，避免每次换号
-export async function qrInit(deviceId = '') {
+export async function qrInit(deviceId = '', eui = '') {
   const id = String(deviceId || '').trim() || ('an_' + crypto.randomUUID().replace(/-/g, ''));
   const p = new URLSearchParams({
     '_qrsize': '480',
@@ -118,7 +120,7 @@ export async function qrInit(deviceId = '') {
     '_locale': 'zh_CN',
     '_dc': String(Date.now()),
   });
-  const r = await fetch(`https://account.xiaomi.com/longPolling/loginUrl?${p}`, { headers: passportHeaders(id) });
+  const r = await fetch(`https://account.xiaomi.com/longPolling/loginUrl?${p}`, { headers: passportHeaders(id, eui) });
   if (!r.ok) throw new Error(`qrInit HTTP ${r.status}`);
   const d = parseXiaomi(await r.text());
   if (!d.lp) throw new Error('qrInit 未返回长轮询地址');
@@ -126,9 +128,9 @@ export async function qrInit(deviceId = '') {
 }
 
 // 2) 长轮询等待扫码一次（约 55s，前端可循环调用）
-export async function qrPoll(lpUrl, deviceId) {
+export async function qrPoll(lpUrl, deviceId, eui = '') {
   // 长轮询响应需要累计 Cookie 并带到后续跳转
-  const res = await follow(lpUrl, passportHeaders(deviceId), { deviceId }, 58000);
+  const res = await follow(lpUrl, passportHeaders(deviceId, eui), { deviceId }, 58000);
   if (res.status !== 200) return { scanned: false };
   let d;
   try { d = parseXiaomi(res.body); } catch { return { scanned: false }; }
@@ -140,6 +142,7 @@ export async function qrPoll(lpUrl, deviceId) {
     'User-Agent': UA_PASSPORT,
     'Content-Type': 'application/x-www-form-urlencoded',
     'Accept': '*/*',
+    ...(String(eui || '').trim() ? { 'EUI': String(eui).trim() } : {}),
   }, seed);
   const finalCookies = loc.finalCookies || {};
   const cookieBag = loc.cookies || {};
@@ -177,6 +180,7 @@ export async function qrPoll(lpUrl, deviceId) {
     deviceId,
     mobileId: deviceId, // 与 deviceId 保持一致，避免设备身份分裂
     apiProfile: 'web',
+    eui: String(eui || '').trim(),
   };
   if (!auth.serviceToken) throw new Error('扫码成功但未拿到 serviceToken');
   if (!auth.cUserId) throw new Error('扫码成功但未拿到 cUserId，请重新扫码');
@@ -198,7 +202,7 @@ export async function refreshAuth(auth, withClientSign = false) {
   });
   const refreshDeviceId = auth.deviceId || '';
   const cookie = `passToken=${auth.passToken}; userId=${auth.userId || ''}; deviceId=${refreshDeviceId}`;
-  const headers = { ...passportHeaders(refreshDeviceId), Cookie: cookie };
+  const headers = { ...passportHeaders(refreshDeviceId, auth.eui), Cookie: cookie };
   const first = await follow(`${ACCOUNT_BASE}/serviceLogin?${p}`, headers);
   const d = parseXiaomi(first.body);
   const code = Number(d?.code ?? 0);
@@ -240,6 +244,52 @@ export async function refreshAuth(auth, withClientSign = false) {
 
 export function profileOf(auth) {
   return auth?.apiProfile === 'android' ? 'android' : 'web';
+}
+
+// 账号常用设备列表：扫码拿到 passToken 后调用，供用户选择与小米汽车 App 一致的手机设备号
+export async function fetchDeviceList(auth) {
+  if (!auth?.passToken || !auth?.userId) return [];
+  const p = new URLSearchParams({
+    userId: String(auth.userId), page: '1', pageSize: '50', _locale: 'zh_CN',
+  });
+  const url = `https://account.xiaomi.com/v3/device/user/list?${p}`;
+  const headers = {
+    ...passportHeaders(auth.deviceId || '', auth.eui),
+    Cookie: `passToken=${auth.passToken}; userId=${auth.userId}; deviceId=${auth.deviceId || ''}`,
+  };
+  try {
+    const res = await follow(url, headers);
+    if (res.status !== 200) return [];
+    const d = parseXiaomi(res.body);
+    const records = d?.data?.records || d?.records || [];
+    if (!Array.isArray(records)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const rec of records) {
+      const id = String(rec?.deviceId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = [rec.deviceName, rec.name, rec.alias, rec.modelName, rec.model]
+        .map(v => String(v || '').trim()).find(Boolean) || '未知设备';
+      const model = String(rec.modelName || rec.model || '').trim();
+      const online = ['isOnline', 'online', 'status', 'active'].some(k => String(rec?.[k] ?? '') === '1');
+      out.push({ deviceId: id, name, model, online });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// 以选中的设备身份重新换取 serviceToken，确保登录、续期与业务会话使用同一个 deviceId/mobileId
+export async function bindDeviceIdentity(auth, targetDeviceId) {
+  const finalId = String(targetDeviceId || '').trim() || auth.deviceId || '';
+  if (!finalId) return auth;
+  if (finalId === auth.deviceId && finalId === auth.mobileId) return auth;
+  const switched = { ...auth, deviceId: finalId, mobileId: finalId };
+  if (finalId === auth.deviceId) return switched; // 仅对齐 mobileId，无需续期
+  const refreshed = await refreshAuth(switched, false);
+  return { ...refreshed, deviceId: finalId, mobileId: finalId };
 }
 
 // 业务请求头：两套配置各自内部一致，混用会被 ICCC 网关判定异常返回 401
