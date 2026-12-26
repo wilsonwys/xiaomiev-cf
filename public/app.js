@@ -272,7 +272,7 @@ function destroyMap() {
 async function mountMap(container, cfg = {}) {
   destroyMap();
   if (!state.config.mapEnabled) return null;
-  state.map = await createMap(container, { ...state.config, ...cfg });
+  state.map = await createMap(container, { ...state.config, ...cfg, onNotify: msg => toast(msg) });
   return state.map;
 }
 function geoTracks(geo, { selectedId = '', days = null } = {}) {
@@ -626,7 +626,7 @@ async function render() {
           </div>` : ''}
         </div>`;
       });
-      $('#tripListMeta').textContent = `共 ${filtered.length} 条` + (filtered.length > 4 ? '' : '');
+      $('#tripListMeta').textContent = `共 ${filtered.length} 条` + (filtered.length > 4 ? '，上下滑动查看' : '');
       $('#tripTableWrap').innerHTML = cards.length
         ? `<div class="trip-cards trip-cards-list">${cards.join('')}</div>`
         : `<p class="note empty-inline">${details.length ? '当前筛选范围内暂无行程' : '暂无行程明细，请先同步'}</p>`;
@@ -735,7 +735,7 @@ async function render() {
       </div>
       <div class="card"><h3>月度充电电量（kWh）</h3>${bars(Object.entries(byMonth).sort((a, b) => a[0].localeCompare(b[0])).map(([m, e]) => ({ m, e })), x => x.m.slice(2).replace('-', '/'), x => x.e, 12, ' kWh')}</div>
       <div class="card">
-        <div class="card-head"><h3>充电记录</h3>${shown.length ? `<span class="card-meta">共 ${shown.length} 条</span>` : ''}</div>
+        <div class="card-head"><h3>充电记录</h3>${shown.length ? `<span class="card-meta">共 ${shown.length} 条${shown.length > 4 ? '，上下滑动查看' : ''}</span>` : ''}</div>
         ${cards.length ? `<div class="record-list">${cards.join('')}</div>` : '<p class="note empty-inline">暂无充电记录，请先同步</p>'}
       </div>
       <p class="note page-note">充电记录由小米接口返回，实测仅保留约 5 个月；更早记录可在导入备份后查看。</p>`;
@@ -862,7 +862,7 @@ async function render() {
         for (const p of [d.tripStartLocation, d.tripEndLocation]) if (p) places[p] = (places[p] || 0) + 1;
       }
       const top = Object.entries(places).sort((a, b) => b[1] - a[1]);
-      if (meta) meta.textContent = top.length ? `共 ${top.length} 处` : '';
+      if (meta) meta.textContent = top.length ? `共 ${top.length} 处` + (top.length > 5 ? '，上下滑动查看' : '') : '';
       box.innerHTML = top.length
         ? top.map(([p, n], idx) => `<div class="place-row"><span class="place-idx">${idx + 1}</span><span class="place-name">${esc(p)}</span><b>${n} 次</b></div>`).join('')
         : '<p class="note empty-inline">暂无地点数据</p>';

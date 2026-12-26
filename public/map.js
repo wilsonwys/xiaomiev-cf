@@ -56,57 +56,67 @@ function ensureLeaflet() {
   return leafletPromise;
 }
 
-// 地图工具条：全屏按钮统一放在地图下方（与回放条 / 提示同一行），全屏时固定到右上安全区
-function resolveToolbar(container, cfg = {}) {
-  const given = typeof cfg.toolbar === 'string' ? document.querySelector(cfg.toolbar) : cfg.toolbar;
-  if (given) return { el: given, auto: false };
-  let tb = container.nextElementSibling;
-  if (tb && tb.classList.contains('map-toolbar')) return { el: tb, auto: false };
-  tb = document.createElement('div');
-  tb.className = 'map-toolbar';
-  container.insertAdjacentElement('afterend', tb);
-  return { el: tb, auto: true };
-}
+// 地图控制栏（对齐安卓版）：悬浮在地图右下角的 36px 方形图标按钮 —— 放大 / 缩小 / 重置视图 / 全屏
+// 图标沿用 Material Outlined 风格，与安卓版 MapControlButton 一致
+const CTRL_ICONS = {
+  in: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M10.5 7.5v6M7.5 10.5h6"/><path d="M20 20l-4.2-4.2"/></svg>',
+  out: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M7.5 10.5h6"/><path d="M20 20l-4.2-4.2"/></svg>',
+  reset: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 5V2L8 6l4 4V7c3.31 0 6 2.69 6 6 0 2.97-2.17 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8zm-6 8c0-1.65.67-3.15 1.76-4.24L6.34 7.34C4.9 8.79 4 10.79 4 13c0 4.08 3.05 7.44 7 7.93v-2.02c-2.83-.48-5-2.94-5-5.91z"/></svg>',
+  fs: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>',
+  fsExit: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>',
+};
 
-// 统一的全屏切换按钮：优先原生 Fullscreen（隐藏手机状态栏/导航栏，铺满挖孔屏），
-// 受限 iframe 拒绝时降级 CSS 全屏；两种模式都触发地图尺寸重算与安全区适配
-function withFullscreen(container, onResize, cfg = {}) {
-  const { el: bar, auto } = resolveToolbar(container, cfg);
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'map-fs-btn';
-  btn.innerHTML = '<span class="fs-ico" aria-hidden="true">⛶</span><span class="fs-label">全屏</span>';
-  btn.title = '全屏';
-  btn.setAttribute('aria-label', '全屏显示地图');
-  const resize = () => { onResize(); setTimeout(onResize, 120); setTimeout(onResize, 360); };
+// 控制栏与全屏切换：优先原生 Fullscreen（隐藏手机状态栏/导航栏，铺满挖孔屏），
+// 受限 iframe 拒绝时降级 CSS 全屏；全屏时控制栏仍固定在右下角，仅全屏按钮切换为退出图标
+function attachControls(container, actions, cfg = {}) {
+  const bar = document.createElement('div');
+  bar.className = 'map-ctrl';
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', '地图控制');
+  const makeBtn = (label, svg) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.title = label; b.setAttribute('aria-label', label);
+    b.innerHTML = svg;
+    return b;
+  };
+  const zoomIn = makeBtn('放大', CTRL_ICONS.in);
+  const zoomOut = makeBtn('缩小', CTRL_ICONS.out);
+  const reset = makeBtn('重置视图，适配全部轨迹', CTRL_ICONS.reset);
+  const fs = makeBtn('全屏', CTRL_ICONS.fs);
+  zoomIn.addEventListener('click', () => { try { actions.zoomIn(); } catch {} });
+  zoomOut.addEventListener('click', () => { try { actions.zoomOut(); } catch {} });
+  reset.addEventListener('click', () => { try { actions.reset(); } catch {} });
+
+  const resize = () => {
+    const run = () => { if (actions.resize) actions.resize(); };
+    run(); setTimeout(run, 120); setTimeout(run, 360);
+  };
   const isOn = () => container.classList.contains('map-fullscreen');
-  const setBtn = on => {
-    const ico = btn.querySelector('.fs-ico'), lbl = btn.querySelector('.fs-label');
-    if (ico) ico.textContent = on ? '✕' : '⛶';
-    if (lbl) lbl.textContent = on ? '退出全屏' : '全屏';
-    btn.title = on ? '退出全屏' : '全屏';
-    btn.setAttribute('aria-label', on ? '退出全屏' : '全屏显示地图');
+  const setFsBtn = on => {
+    fs.innerHTML = on ? CTRL_ICONS.fsExit : CTRL_ICONS.fs;
+    fs.title = on ? '退出全屏' : '全屏';
+    fs.setAttribute('aria-label', on ? '退出全屏' : '全屏');
   };
   const applyOn = () => {
     container.classList.add('map-fullscreen');
     document.body.classList.add('map-fs-open');
-    setBtn(true);
+    setFsBtn(true);
     resize();
   };
   const applyOff = () => {
     container.classList.remove('map-fullscreen');
     document.body.classList.remove('map-fs-open');
-    setBtn(false);
+    setFsBtn(false);
     resize();
   };
   const exit = async () => {
     try { if (document.fullscreenElement) await document.exitFullscreen(); } catch {}
-    applyOff();
+    if (isOn()) applyOff();
   };
   const enter = async () => {
     applyOn();
     try {
-      // 全屏整个文档而非单个地图容器，使回放控制条等悬浮 UI 在全屏下仍可见
+      // 全屏整个文档而非单个地图容器，兼容原生全屏与 CSS 全屏降级
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
       }
@@ -115,10 +125,7 @@ function withFullscreen(container, onResize, cfg = {}) {
     }
     resize();
   };
-  btn.addEventListener('click', e => {
-    e.stopPropagation();
-    if (isOn()) exit(); else enter();
-  });
+  fs.addEventListener('click', e => { e.stopPropagation(); if (isOn()) exit(); else enter(); });
   const onFsChange = () => {
     // 用户按系统返回键或 Esc 退出原生全屏时，同步清理 CSS 状态
     if (!document.fullscreenElement && isOn()) applyOff();
@@ -126,14 +133,31 @@ function withFullscreen(container, onResize, cfg = {}) {
   const onKey = e => { if (e.key === 'Escape' && isOn()) exit(); };
   document.addEventListener('fullscreenchange', onFsChange);
   document.addEventListener('keydown', onKey);
-  bar.prepend(btn);
+  // 控制栏压在地图画布上，阻止事件冒泡触发地图拖拽 / 点击
+  for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'dblclick', 'click', 'wheel']) {
+    bar.addEventListener(ev, e => e.stopPropagation(), { passive: true });
+  }
+  bar.append(zoomIn, zoomOut, reset, fs);
+  container.appendChild(bar);
   return () => {
     document.removeEventListener('fullscreenchange', onFsChange);
     document.removeEventListener('keydown', onKey);
     if (document.fullscreenElement === container) document.exitFullscreen().catch(() => {});
     document.body.classList.remove('map-fs-open');
-    btn.remove();
-    if (auto) bar.remove();
+    container.classList.remove('map-fullscreen');
+    bar.remove();
+  };
+}
+
+// 全屏时替代回放条的「轨迹回放中」提示胶囊（对齐安卓版全屏 Dialog）
+function attachReplayPill(container) {
+  const pill = document.createElement('div');
+  pill.className = 'map-replay-pill hidden';
+  pill.textContent = '轨迹回放中';
+  container.appendChild(pill);
+  return {
+    set(active) { pill.classList.toggle('hidden', !active); },
+    destroy() { pill.remove(); },
   };
 }
 
@@ -169,7 +193,9 @@ export async function createMap(container, cfg) {
 
 function leafletAdapter(container, L, theme, cfg = {}) {
   container.dataset.mapTheme = theme;
-  const map = L.map(container, { zoomControl: true, attributionControl: false }).setView([31.82, 117.23], 11);
+  const notify = typeof cfg.onNotify === 'function' ? cfg.onNotify : () => {};
+  // 缩放按钮改由右下角统一控制栏提供（与安卓版一致），关闭 Leaflet 默认左上角控件
+  const map = L.map(container, { zoomControl: false, attributionControl: false }).setView([31.82, 117.23], 11);
   L.tileLayer(TILE_URL, { subdomains: '1234', maxZoom: 18 }).addTo(map);
   const layer = L.layerGroup().addTo(map);
   const markers = L.layerGroup().addTo(map);
@@ -177,7 +203,13 @@ function leafletAdapter(container, L, theme, cfg = {}) {
   let box = bounds();
   let destroyed = false;
   const safeResize = () => { if (!destroyed) map.invalidateSize(); };
-  const detachFs = withFullscreen(container, safeResize, cfg);
+  const fitBox = () => { if (box.isValid()) map.fitBounds(box.pad(0.12), { maxZoom: 15 }); };
+  const detachFs = attachControls(container, {
+    zoomIn: () => map.zoomIn(),
+    zoomOut: () => map.zoomOut(),
+    reset: () => { if (box.isValid()) fitBox(); else notify('暂无轨迹可重置视图'); },
+    resize: safeResize,
+  }, cfg);
   return {
     engine: '免 Key 高德瓦片',
     replay: { available: false },
@@ -220,7 +252,8 @@ function leafletAdapter(container, L, theme, cfg = {}) {
       }
       setTimeout(safeResize, 60);
     },
-    fit() { if (box.isValid()) map.fitBounds(box.pad(0.12), { maxZoom: 15 }); },
+    fit() { if (box.isValid()) fitBox(); },
+    reset() { if (box.isValid()) fitBox(); },
     destroy() { destroyed = true; detachFs(); map.remove(); },
   };
 }
@@ -228,6 +261,7 @@ function leafletAdapter(container, L, theme, cfg = {}) {
 function amapAdapter(container, AMap, theme, cfg = {}) {
   const styleOf = t => t === 'light' ? 'amap://styles/normal' : 'amap://styles/dark';
   container.dataset.mapTheme = theme;
+  const notify = typeof cfg.onNotify === 'function' ? cfg.onNotify : () => {};
   const map = new AMap.Map(container, { zoom: 11, center: [117.23, 31.82], mapStyle: styleOf(theme) });
   let overlays = [];
   let bounds = null;
@@ -264,7 +298,12 @@ function amapAdapter(container, AMap, theme, cfg = {}) {
     hit.setMap(map); overlays.push(hit);
     try { hit.on('click', () => showInfo(pos, text)); } catch {}
   };
-  const emit = s => { replayStatus = s; if (replayCb) replayCb(s); };
+  const pill = attachReplayPill(container);
+  const emit = s => {
+    replayStatus = s;
+    pill.set(s === 'playing' || s === 'paused');
+    if (replayCb) replayCb(s);
+  };
   const clearReplay = () => {
     clearTimeout(fallbackTimer); fallbackTimer = null;
     if (replayMarker) {
@@ -283,7 +322,16 @@ function amapAdapter(container, AMap, theme, cfg = {}) {
     }
     fallbackTimer = setTimeout(fallbackStep, 120);
   };
-  const detachFs = withFullscreen(container, () => map.resize && map.resize(), cfg);
+  const fitBoundsView = () => {
+    if (bounds) map.setFitView(overlays, false, [30, 30, 30, 30]);
+    else notify('暂无轨迹可重置视图');
+  };
+  const detachFs = attachControls(container, {
+    zoomIn: () => { try { map.zoomIn(); } catch {} },
+    zoomOut: () => { try { map.zoomOut(); } catch {} },
+    reset: fitBoundsView,
+    resize: () => { try { map.resize && map.resize(); } catch {} },
+  }, cfg);
   return {
     engine: '高德地图 JS API',
     setTheme(t) {
@@ -388,6 +436,7 @@ function amapAdapter(container, AMap, theme, cfg = {}) {
       if (bounds) map.setFitView(overlays, false, [30, 30, 30, 30]);
     },
     fit() { if (bounds) map.setFitView(overlays, false, [30, 30, 30, 30]); },
-    destroy() { destroyed = true; clearReplay(); detachFs(); try { infoWin && infoWin.close(); } catch {} map.destroy(); },
+    reset() { fitBoundsView(); },
+    destroy() { destroyed = true; clearReplay(); detachFs(); pill.destroy(); try { infoWin && infoWin.close(); } catch {} map.destroy(); },
   };
 }
