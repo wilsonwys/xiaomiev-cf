@@ -17,6 +17,9 @@
 **关键坑**：
 - 扫码后若未完成设备确认，`passToken` 刷新得到的 `serviceToken` 仍可调用业务接口，但必须把 `cUserId` 设为账号绑定后的 `xiaomiUserId`（长 ID），而不是 `passToken` 里的短数字 `uid`，否则全部业务接口返回 HTTP 401。
 - 其他端再次扫码登录会顶掉 `passToken`；此时续期会失败，但现有 `serviceToken` 仍可能有效。同步引擎在续期失败时保留现有凭据继续尝试业务接口，只有接口明确返回 401 才提示重新扫码。
+- 扫码初始化优先复用已保存的设备号（`sync_state.auth_device_id`），避免每次扫码换号；长轮询与回调跳转逐跳累计 `Set-Cookie`，并保存 `cUserIdAlt` 备用候选（最终回调 Cookie 优先，其次长轮询响应 / 响应体 / 跳转链）。
+- 续期时网页配置不带 `clientSign`，Android App 配置带 `clientSign = Base64(SHA1("nonce=<nonce>&<ssecurity>"))`；两套业务请求头必须各自内部一致（网页：iOS Runner UA + 仅 `serviceToken/cUserId`；Android：`okhttp/3.14.9` + Android 设备头 + `mobileId/ph/slh/ssecurity` Cookie，并先 `loginDevice` 注册本会话独立设备）。
+- 401 恢复阶梯：先用另一套请求配置重试当前凭据 → 分别按 Android（带 `clientSign`）/ 网页配置静默续期 → 逐个尝试备用 `cUserId`（两套配置各一次），成功即保存新凭据并继续同步，全部失败才提示重新扫码。
 
 ## 2. 小米 ICCC 业务接口（均为 POST + JSON）
 
@@ -109,7 +112,11 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 | `parking-spot` | 停车位，一份 | `parking` | — |
 | `refreshResults` | 实时车况快照，一份 | `latest` | — |
 
-唯一约束 `(source, biz_key)`，UPSERT 幂等去重。业务视图 `/api/views` 全部由原始 JSON 即时重算，不落衍生表；`/api/export` 可按原格式全量导出备份。
+唯一约束 `(source, biz_key)`，UPSERT 幂等去重。业务视图 `/api/views` 全部由原始 JSON 即时重算，不落衍生表。
+
+**备份与导入**：
+- `GET /api/export`：导出全量原始格式 JSON（`records` 数组含 `source/biz_key/vid/occurred_on/raw_json/first_seen/updated_at`）；前端在浏览器用 zip.js 压缩为 `micar-backup.json` 的 zip，填写密码时使用 WinZip AES-256（与安卓版 zip4j 通用）。
+- `POST /api/import`：接收 `{records:[...]}`（或纯数组，单次最多 2000 条），校验 `source/biz_key/raw_json` 后按 `(source, biz_key)` 幂等 UPSERT：更新 `raw_json/vid/occurred_on/updated_at`，保留已存在的 `first_seen`；导入后从 `getUserCarListV3` 原始记录重建 `vehicles` 快照。前端按 300 条一批上传，兼容旧版纯 JSON、普通 zip 与加密 zip（缺密码/密码错误会提示重新输入）。
 
 ## 6. 同步策略（游标 `sync_cursor`）
 
@@ -125,7 +132,7 @@ Base：`https://mobile.iccc.xiaomiev.com/mobile`
 8. `trip_days` 按活跃日 + 近 7 天逐日补拉行程列表，收集 `pendingTrips`
 9. `details` 逐条补拉缺失的行程详情与轨迹 → 回到 `cars` 做增量检查
 
-Cron `0 * * * *` 每小时自动推进；手动 `/api/sync` 每次推进若干步。
+Cron `0 * * * *` 每小时自动推进；手动 `/api/sync` 每次推进若干步。同步过程中遇到 401 会触发凭据恢复阶梯，成功后重试当前阶段并保存新凭据，游标不会丢失。
 
 **累计里程曲线（`/api/views` 的 `mileage`）**：`queryMonthStats` 的 `dayStats.dayMileages` 覆盖历史各自然日（含 0 里程日），逐日累加得到累计里程；当月月报尚未生成时，与实时总里程 `13.2.1` 存在差额，接口返回 `{ points: [[YYYY-MM-DD, 累计km]], statsThrough, current, today, tail }`，前端用 SVG 折线图展示，`tail` 以虚线连接到今日实时总里程。游标新增 `lastOk` 记录最近一次成功同步时间（失败不覆盖），页面「最后同步」优先展示 `lastOk || lastRun`。
 

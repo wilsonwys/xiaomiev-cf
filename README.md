@@ -27,7 +27,8 @@
 - **充电**：快充 / 慢充筛选、月度充电量柱状图与充电记录列表。
 - **能效**：月度统计卡片（最新在前）与里程趋势；基于行程详情计算「行程之最」（单次最远 / 最近 / 最久 / 最短、最早 / 最晚出发与抵达、最高速度、最快 / 最慢均速），点击卡片跳转对应行程。
 - **车况**：24 项实时状态分组卡片（电量与续航、空调与座舱、门锁与车窗、四轮胎压 kPa、车辆状态），支持手动同步与自动同步。
-- **原始记录与导出**：内置原始记录浏览器与全量 JSON 导出；可在设置页管理账号密码与地图引擎。
+- **原始记录与备份**：内置原始记录浏览器；支持导出与安卓版米车助手兼容的原始格式 JSON 备份（可压缩为 zip 并用 AES-256 加密），以及导入 zip / JSON 备份并按 `(source, biz_key)` 幂等合并。可在设置页管理账号密码与地图引擎。
+- **登录与同步稳健性**：扫码复用历史设备号、完整累计登录跳转 Cookie；遇到 401 时自动执行恢复阶梯（切换请求配置、静默续期、尝试备用 cUserId），仍失败才提示重新扫码。
 - **主题与地图**：深色 / 浅色主题切换；地图随主题适配。默认 Leaflet + 高德公开瓦片（免 Key），可选高德官方 JS API 2.0。
 
 ## 部署
@@ -130,7 +131,7 @@ xiaomiev-cf/
 │   ├── app.js
 │   ├── map.js               # Leaflet / 高德地图适配层
 │   ├── styles.css
-│   └── vendor/              # 自托管 Leaflet 与车模图片
+│   └── vendor/              # 自托管 Leaflet、车模图片与 zip.js（备份压缩/加密）
 ├── schema/001_init.sql      # D1 表结构
 ├── scripts/
 │   ├── deploy.sh            # 一键部署
@@ -167,6 +168,7 @@ xiaomiev-cf/
 | [Ponyix/xiaomiev-mate](https://github.com/Ponyix/xiaomiev-mate) | 主要的功能与交互设计参考。本项目采用不同的技术栈（Cloudflare Workers + D1）与独立编写的后端、前端代码，未复制原项目源码与品牌资产。 |
 | [guopenglong/xiaomicartoken](https://github.com/guopenglong/xiaomicartoken) | 小米汽车登录协议与令牌获取方式的参考。 |
 | [chhc007/micar_homeassistant](https://github.com/chhc007/micar_homeassistant) | 小米汽车 ICCC 接口与车况 iid 字段含义的交叉核对参考（本项目未包含控车功能）。 |
+| [gildas-lormeau/zip.js](https://github.com/gildas-lormeau/zip.js) | 前端 zip 压缩与 WinZip AES-256 加解密（BSD-3-Clause，许可证见 `public/vendor/ZIPJS-LICENSE.txt`）。 |
 
 本项目与小米公司及上述项目作者无任何关联、合作或背书关系。接口说明来自对自有账号数据的实测与公开资料整理，仅用于自有数据的个人管理。
 

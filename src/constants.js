@@ -6,6 +6,13 @@ export const CALLBACK = `${ICCC_BASE}/sts`;
 export const APP_PACKAGE = 'com.mi.car.mobile';
 
 export const UA_HTTP = 'Runner/25121723 CFNetwork/3860.300.31 Darwin/25.2.0';
+// Android App 配置：UA 与下方设备头必须成套使用（恢复阶梯备用）
+export const UA_ANDROID_HTTP = 'okhttp/3.14.9';
+export const DEVICE_MODEL = '25128PNA1C';
+export const DEVICE_OS_VERSION = 'BP2A.250605.031.A3';
+export const ANDROID_SDK = '36';
+export const APP_VERSION = '2.3.25';
+export const APP_VERSION_CODE = '26040914';
 export const UA_PASSPORT =
   'Dalvik/2.1.0 (Linux; U; Android 15; 25128PNA1C Build/BP2A.250605.031.A3) ' +
   'APP/car.mobile APPV/26040914 MK/WGlhb21pIDE1IFVsdHJh ' +

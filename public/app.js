@@ -1,6 +1,11 @@
 // xiaomiev-cf 前端（独立实现，数据来自 /api/views 与 /api/records）
 import { createMap } from './map.js';
 
+// zip.js 不使用 Worker，避免依赖额外 worker 文件
+if (globalThis.zip?.configure) {
+  try { globalThis.zip.configure({ useWebWorkers: false }); } catch { /* ignore */ }
+}
+
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -78,7 +83,7 @@ let state = { view: 'dashboard', views: null, records: [], source: '', cursor: n
   config: { mapEnabled: true, mapProvider: 'tiles', replayEnabled: false, amapKeyConfigured: false }, geo: null,
   map: null, selectedTripId: '', tripFilter: 'all', tripDate: { y: 'all', m: 'all', d: 'all' },
   fpFilter: { y: 'all', m: 'all', d: 'all' }, fpSelectedDays: null,
-  trackCache: new Map(), extremes: null };
+  trackCache: new Map(), extremes: null, backupMsg: '' };
 let renderSeq = 0;
 const okCoord = v => v != null && v !== '' && String(v) !== 'null' && Number.isFinite(Number(v));
 
@@ -883,7 +888,7 @@ async function render() {
             ${infoCard('账号 userId', s.bound ? s.userId : '—')}
           </div>
           <p class="muted">${s.bound ? '凭据加密存储于 D1，不进 git；其他端重新扫码可能顶替登录态，失效时在此重新绑定。' : '尚未绑定。使用小米手机上的小米汽车 App 扫码，凭据加密存储，不进 git。'}</p>
-          <div class="toolbar"><button id="qrBtn" class="btn primary">生成登录二维码</button><button id="exportBtn" class="btn">导出全量原格式 JSON</button></div>
+          <div class="toolbar"><button id="qrBtn" class="btn primary">生成登录二维码</button></div>
           <div id="qrArea"></div>
         </div>
         <div class="card"><h3>同步状态</h3>
@@ -897,6 +902,17 @@ async function render() {
           <details class="cursor-detail"><summary>同步游标详情</summary><pre class="json">${esc(JSON.stringify(s.cursor || {}, null, 2))}</pre></details>
           <p class="note">Cron 每小时自动推进，按主键去重补拉缺失历史。${s.cursor?.lastError ? '上次异常：' + esc(s.cursor.lastError) : ''}</p>
         </div>
+      </div>
+      <div class="card"><h3>备份与导入</h3>
+        <p class="muted">导出与安卓版米车助手兼容的原始格式 JSON 并压缩为 zip；填写密码后使用 AES-256 加密（留空仅压缩不加密）。导入支持加密 zip、普通 zip 与旧版 JSON，按 (source, biz_key) 幂等合并，不删除现有数据。</p>
+        <div class="toolbar backup-bar">
+          <input id="exportPwd" type="password" placeholder="导出密码（可选，AES-256 加密）" autocomplete="new-password" />
+          <button id="exportZipBtn" class="btn primary">导出备份（zip）</button>
+          <button id="importBtn" class="btn">导入备份</button>
+          <button id="exportJsonBtn" class="btn ghost">仅导出 JSON</button>
+          <input id="importFile" type="file" accept=".zip,.json,application/zip,application/json" class="hidden" />
+        </div>
+        <p id="backupMsg" class="note">${esc(state.backupMsg || '')}</p>
       </div>
       <div class="card"><h3>原始记录浏览器（小米原格式）</h3>
         <div class="toolbar"><select id="srcSel">${opts}</select><span class="hint">当前显示 ${state.records.length} 条</span></div>
@@ -962,7 +978,19 @@ async function render() {
         await render();
       } catch (e) { $('#mapMsg').textContent = e.message; }
     };
-    $('#exportBtn').onclick = () => { location.href = '/api/export'; };
+    $('#exportJsonBtn').onclick = () => { location.href = '/api/export'; };
+    $('#exportZipBtn').onclick = exportBackupZip;
+    $('#importBtn').onclick = () => {
+      state.backupMsg = '';
+      const msg = $('#backupMsg'); if (msg) msg.textContent = '';
+      $('#importFile').click();
+    };
+    $('#importFile').onchange = async e => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      await importBackupFile(file);
+    };
     $('#qrBtn').onclick = startQrLogin;
     $('#srcSel').onchange = async e => { state.source = e.target.value; await render(); };
     $('#pwdForm').onsubmit = async e => {
@@ -1007,6 +1035,148 @@ async function startQrLogin() {
     };
     setTimeout(poll, 3000);
   } catch (e) { area.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+function backupStatus(text) {
+  state.backupMsg = text;
+  const msg = $('#backupMsg');
+  if (msg) msg.textContent = text;
+}
+
+function isZipBytes(bytes) {
+  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && [3, 5, 7].includes(bytes[2]);
+}
+
+// 读取备份文本：兼容旧版纯 JSON、普通 zip 与 AES 加密 zip（密码错误/缺失抛 code=PASSWORD）
+async function readBackupText(file, password) {
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  if (!file.size) throw new Error('备份文件为空');
+  if (!isZipBytes(head)) {
+    const text = await file.text();
+    if (!text.trim()) throw new Error('备份文件为空');
+    return text;
+  }
+  if (!globalThis.zip) throw new Error('压缩组件未加载，请刷新页面后重试');
+  const zr = new zip.ZipReader(new zip.BlobReader(file), password ? { password } : {});
+  try {
+    const entries = await zr.getEntries();
+    const files = entries.filter(e => !e.directory);
+    if (!files.length) throw new Error('压缩包内没有备份文件');
+    const entry = files.find(e => /\.json$/i.test(e.filename)) || files[0];
+    try {
+      return await entry.getData(new zip.TextWriter());
+    } catch (e) {
+      const m = String(e?.message || e);
+      if (/password|encrypt|decrypt/i.test(m)) {
+        const err = new Error('PASSWORD');
+        err.code = 'PASSWORD';
+        throw err;
+      }
+      throw new Error('解压失败：' + m);
+    }
+  } catch (e) {
+    if (e.code === 'PASSWORD') throw e;
+    if (/password|encrypt|decrypt/i.test(String(e?.message || e))) {
+      const err = new Error('PASSWORD');
+      err.code = 'PASSWORD';
+      throw err;
+    }
+    throw e;
+  } finally {
+    try { await zr.close(); } catch { /* ignore */ }
+  }
+}
+
+async function exportBackupZip() {
+  const btn = $('#exportZipBtn');
+  if (!btn) return;
+  const pwd = ($('#exportPwd')?.value || '').trim();
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = pwd ? '加密压缩中…' : '压缩中…';
+  backupStatus('');
+  try {
+    if (!globalThis.zip) throw new Error('压缩组件未加载，请刷新页面后重试');
+    const r = await fetch('/api/export', { credentials: 'same-origin' });
+    if (!r.ok) throw new Error('导出数据失败 HTTP ' + r.status);
+    const text = await r.text();
+    const writer = new zip.ZipWriter(new zip.BlobWriter('application/zip'));
+    await writer.add(
+      'micar-backup.json',
+      new zip.TextReader(text),
+      pwd ? { password: pwd, encryptionStrength: 3 } : {}
+    );
+    const blob = await writer.close();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `xiaomiev-cf-backup-${nowCST().replace(/-/g, '')}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    let n = 0;
+    try { n = JSON.parse(text).records?.length || 0; } catch { /* ignore */ }
+    backupStatus(pwd
+      ? `已导出 ${n} 条原始记录（AES-256 加密，请牢记解压密码）`
+      : `已导出 ${n} 条原始记录（未加密）`);
+    toast(pwd ? '加密备份已导出' : '备份已导出');
+  } catch (e) {
+    backupStatus('导出失败：' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function importBackupFile(file) {
+  const btn = $('#importBtn');
+  if (btn) btn.disabled = true;
+  backupStatus(`正在读取 ${file.name}…`);
+  try {
+    let pwd = '';
+    let text = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        text = await readBackupText(file, pwd);
+        break;
+      } catch (e) {
+        if (e.code === 'PASSWORD') {
+          const input = prompt(attempt === 0 ? '该备份压缩包已加密，请输入解压密码' : '解压密码错误，请重新输入');
+          if (input == null) { backupStatus('已取消导入'); return; }
+          pwd = input;
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (text == null) throw new Error('解压密码错误，导入已取消');
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('备份文件不是有效的 JSON'); }
+    const records = Array.isArray(data) ? data : (Array.isArray(data.records) ? data.records : null);
+    if (!records || !records.length) throw new Error('未找到 records 记录数组');
+    let imported = 0, skipped = 0, vehicles = 0;
+    const CHUNK = 300;
+    for (let i = 0; i < records.length; i += CHUNK) {
+      backupStatus(`正在导入 ${Math.min(i + CHUNK, records.length)}/${records.length} 条…`);
+      const r = await api('/api/import', {
+        method: 'POST',
+        body: JSON.stringify({ records: records.slice(i, i + CHUNK) }),
+      });
+      imported += Number(r.imported || 0);
+      skipped += Number(r.skipped || 0);
+      vehicles = Number(r.vehicles || vehicles);
+    }
+    backupStatus(`导入完成：合并 ${imported} 条` + (skipped ? `，跳过 ${skipped} 条` : '') + `，车辆快照 ${vehicles} 辆`);
+    toast('备份导入完成');
+    await loadViews();
+    await render();
+  } catch (e) {
+    backupStatus('导入失败：' + (e.message || e));
+  } finally {
+    const b = $('#importBtn');
+    if (b) b.disabled = false;
+  }
 }
 
 async function boot() {

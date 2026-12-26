@@ -1,6 +1,6 @@
 // xiaomiev-cf · Cloudflare Worker 入口
 import { qrInit, qrPoll } from './xiaomi.js';
-import { loadAuth, saveAuth, getState, setState } from './store.js';
+import { loadAuth, saveAuth, getState, setState, rebuildVehicles } from './store.js';
 import { syncStep } from './sync.js';
 import { signSession, verifySession, sha256Hex } from './crypto.js';
 
@@ -215,9 +215,14 @@ async function handleApi(request, env, url) {
     });
   }
 
-  // 小米扫码绑定
+  // 小米扫码绑定：优先复用历史设备号，避免每次扫码换号挤掉其他端登录
   if (path === '/api/auth/qr-init' && request.method === 'POST') {
-    const q = await qrInit();
+    const saved = await getState(env.DB, 'auth_device_id');
+    let prevAuth = null;
+    try { prevAuth = await loadAuth(env.DB, env.AUTH_SECRET); } catch { /* 凭据不可解密时忽略 */ }
+    const deviceId = saved?.deviceId || prevAuth?.deviceId || '';
+    const q = await qrInit(deviceId);
+    await setState(env.DB, 'auth_device_id', { deviceId: q.deviceId });
     await setState(env.DB, 'qr_session', { lp: q.lp, deviceId: q.deviceId, timeout: q.timeout, exp: Date.now() + q.timeout * 1000 });
     return json({ qr: q.qr, loginUrl: q.loginUrl, timeout: q.timeout });
   }
@@ -227,6 +232,7 @@ async function handleApi(request, env, url) {
     const res = await qrPoll(s.lp, s.deviceId);
     if (!res.scanned) return json({ scanned: false });
     await saveAuth(env.DB, env.AUTH_SECRET, res.auth);
+    await setState(env.DB, 'auth_device_id', { deviceId: res.auth.deviceId || s.deviceId });
     await setState(env.DB, 'qr_session', null);
     return json({ scanned: true, userId: res.auth.userId });
   }
@@ -271,10 +277,50 @@ async function handleApi(request, env, url) {
     return json({ total: total?.n || 0, bySource: counts.results || [] });
   }
 
+  // 导入备份：兼容网页/安卓导出的 JSON（records 数组或纯数组），按 (source, biz_key) 幂等合并
+  if (path === '/api/import' && request.method === 'POST') {
+    const payload = await request.json().catch(() => null);
+    const records = Array.isArray(payload) ? payload : (Array.isArray(payload?.records) ? payload.records : null);
+    if (!records || !records.length) return err('未找到 records 记录数组', 400);
+    if (records.length > 2000) return err('单次导入记录过多，请分批导入', 413);
+    const ts = new Date().toISOString();
+    let skipped = 0;
+    let batch = [];
+    const flush = async () => {
+      if (batch.length) await env.DB.batch(batch.splice(0));
+    };
+    for (const raw of records) {
+      if (!raw || typeof raw !== 'object') { skipped++; continue; }
+      const source = String(raw.source ?? '').trim();
+      const bizKey = String(raw.biz_key ?? raw.bizKey ?? '').trim();
+      const rawEl = raw.raw_json ?? raw.rawJson;
+      let rawStr = '';
+      if (typeof rawEl === 'string') rawStr = rawEl;
+      else if (rawEl != null) rawStr = JSON.stringify(rawEl);
+      if (!source || !bizKey || !rawStr) { skipped++; continue; }
+      const vid = raw.vid == null ? null : String(raw.vid);
+      const occurred = raw.occurred_on ?? raw.occurredOn ?? null;
+      const firstSeen = typeof raw.first_seen === 'string' && raw.first_seen ? raw.first_seen : ts;
+      batch.push(env.DB.prepare(
+        `INSERT INTO raw_records (source, biz_key, vid, occurred_on, raw_json, first_seen, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(source, biz_key) DO UPDATE SET
+           raw_json = excluded.raw_json,
+           vid = COALESCE(excluded.vid, raw_records.vid),
+           occurred_on = COALESCE(excluded.occurred_on, raw_records.occurred_on),
+           updated_at = excluded.updated_at`
+      ).bind(source, bizKey, vid, occurred, rawStr, firstSeen, ts));
+      if (batch.length >= 40) await flush();
+    }
+    await flush();
+    const vehicles = await rebuildVehicles(env.DB);
+    return json({ ok: true, received: records.length, imported: records.length - skipped, skipped, vehicles });
+  }
+
   // 全量原格式导出（JSON 备份）
   if (path === '/api/export') {
     const rows = await env.DB.prepare('SELECT source, biz_key, vid, occurred_on, raw_json, r2_key, first_seen, updated_at FROM raw_records ORDER BY id').all();
-    return new Response(JSON.stringify({ exportedAt: new Date().toISOString(), records: rows.results || [] }, null, 2), {
+    return new Response(JSON.stringify({ exportedAt: new Date().toISOString(), app: 'xiaomiev-cf', records: rows.results || [] }, null, 2), {
       headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': 'attachment; filename="xiaomiev-cf-backup.json"' },
     });
   }

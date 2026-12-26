@@ -368,6 +368,7 @@ details.cursor-detail pre.json { border: 0; background: transparent; padding: 10
 .toolbar { display: flex; gap: 8px; align-items: center; margin: 0; flex-wrap: wrap; }
 .toolbar select { width: auto; min-width: 130px; height: 34px; padding: 0 28px 0 10px; font-size: 13px; }
 .toolbar .hint { margin-left: auto; font-size: 12px; color: var(--muted); }
+.backup-bar input[type="password"] { width: auto; flex: 1 1 220px; max-width: 320px; height: 34px; padding: 0 12px; font-size: 13px; }
 
 /* 行程卡片 */
 .trip-cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
